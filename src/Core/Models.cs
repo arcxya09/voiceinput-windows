@@ -160,11 +160,20 @@ public record TermData
     public string PredictionReason { get; init; } = "";
     public string PredictionRelation { get; init; } = "";
     public string PredictionConfusion { get; init; } = "";
+    public string PredictionHeardForm { get; init; } = "";
     public string PredictionRisk { get; init; } = "";
     public int PredictionRelevance { get; init; }
     public int PredictionDifficulty { get; init; }
     public bool PredictionExtended { get; init; }
-    [JsonIgnore] public string OriginLabel => Origin == "Predicted" ? "AI 预测易错词 · 低权重试用" : Origin == "Extracted" ? "历史提取" : "个人词条";
+    [JsonIgnore] public string OriginLabel => Origin switch
+    {
+        "Predicted" when PredictionHeardForm.Length > 0 => "历史听写疑似误识 · 热词试用",
+        "Predicted" => "AI 预测易错词 · 低权重试用",
+        "Extracted" => "历史提取",
+        "AiGenerated" => "AI 领域生成",
+        "CorrectionLearning" => "已确认纠错",
+        _ => "个人词条"
+    };
     [JsonIgnore] public long UsageCount { get; init; }
     [JsonIgnore] public long CorrectionCount { get; init; }
     [JsonIgnore] public DateTimeOffset? LastUsedAt { get; init; }

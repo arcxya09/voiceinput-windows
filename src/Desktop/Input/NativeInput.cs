@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace RealtimeTranscription.Desktop.Input;
 
-public record NativeTarget(IntPtr Window,IntPtr Focus,uint Thread,uint Process);
+public record NativeTarget(IntPtr Window,IntPtr Focus,uint Thread,uint Process,bool CaretOnly=false);
 public record InputTarget(NativeTarget Native,string WorkerId,string CaptureId,bool CheckSelection=true);
 public record DeliveryResult(string State,string Message,int Accepted=0)
 {
@@ -34,6 +34,7 @@ internal static class Win32
     [DllImport("user32.dll")]public static extern bool GetGUIThreadInfo(uint thread,ref Gui info);
     [DllImport("user32.dll")]public static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")]public static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll")]internal static extern bool IsChild(IntPtr parent,IntPtr child);
     [DllImport("user32.dll")]public static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll",SetLastError=true)]public static extern uint SendInput(uint count,Input[] input,int size);
     [DllImport("user32.dll")]public static extern uint GetClipboardSequenceNumber();
@@ -66,9 +67,20 @@ internal static class Win32
         uint thread=GetWindowThreadProcessId(hwnd,out uint process);if(process==(uint)Environment.ProcessId)return null;
         var gui=new Gui{Size=(uint)Marshal.SizeOf<Gui>()};
         if(thread==0||GetForegroundWindow()!=hwnd)return null;
-        bool hasFocus=GetGUIThreadInfo(thread,ref gui)&&gui.Focus!=IntPtr.Zero&&IsWindow(gui.Focus);
-        if(GetForegroundWindow()!=hwnd)return null;
-        return hasFocus?new(hwnd,gui.Focus,thread,process):allowMissingFocus?new(hwnd,IntPtr.Zero,thread,process):null;
+        NativeTarget? target = null;
+        // A shared input queue can report focus belonging to another top-level
+        // window. A menu or move/size loop is also not a text input target.
+        const uint menuOrMove = 0x02 | 0x04 | 0x08 | 0x10;
+        if (GetGUIThreadInfo(thread, ref gui) && (gui.Flags & menuOrMove) == 0)
+        {
+            bool Belongs(IntPtr child) => child != IntPtr.Zero && (child == hwnd || IsChild(hwnd, child));
+            if (Belongs(gui.Focus)) target = new(hwnd, gui.Focus, thread, process);
+            else if (gui.Focus == IntPtr.Zero && gui.Active == hwnd && (gui.Flags & 0x01) != 0 &&
+                Belongs(gui.Caret) && IsStandardEdit(ClassName(gui.Caret)))
+                target = new(hwnd, gui.Caret, thread, process, CaretOnly: true);
+        }
+        if (GetForegroundWindow() != hwnd) return null;
+        return target ?? (allowMissingFocus ? new(hwnd, IntPtr.Zero, thread, process) : null);
     }
     // Foreground identity only: child-focus churn is handled separately while recording.
     public static FocusObservation ObserveWindow(NativeTarget target)
@@ -82,15 +94,11 @@ internal static class Win32
     }
     public static FocusObservation Observe(NativeTarget target)
     {
-        var foreground=GetForegroundWindow();
-        if(foreground==IntPtr.Zero)return FocusObservation.Unavailable;
-        if(foreground!=target.Window||!IsWindow(target.Window)||(target.Focus!=IntPtr.Zero&&!IsWindow(target.Focus))||!IsWindowEnabled(target.Window))return FocusObservation.Changed;
-        uint thread=GetWindowThreadProcessId(foreground,out uint process);
-        if(thread!=target.Thread||process!=target.Process)return FocusObservation.Changed;
-        var gui=new Gui{Size=(uint)Marshal.SizeOf<Gui>()};
-        if(!GetGUIThreadInfo(thread,ref gui)||gui.Focus==IntPtr.Zero)return FocusObservation.Unavailable;
-        if(GetForegroundWindow()!=foreground)return FocusObservation.Changed;
-        return target.Focus==IntPtr.Zero?FocusObservation.Unavailable:gui.Focus==target.Focus?FocusObservation.Stable:FocusObservation.Changed;
+        var window = ObserveWindow(target);
+        if (window != FocusObservation.Stable) return window;
+        var current = Current(allowMissingFocus: true);
+        if (current == null || current.Focus == IntPtr.Zero) return FocusObservation.Unavailable;
+        return current == target ? FocusObservation.Stable : FocusObservation.Changed;
     }
     public static string ClassName(IntPtr hwnd)
     {
@@ -103,14 +111,16 @@ internal static class Win32
         name.Equals("Edit",StringComparison.OrdinalIgnoreCase)||name.StartsWith("RichEdit",StringComparison.OrdinalIgnoreCase)||
         name is "TEdit" or "TMemo"||
         name.StartsWith("WindowsForms10.EDIT.",StringComparison.OrdinalIgnoreCase)||name.StartsWith("WindowsForms10.RichEdit",StringComparison.OrdinalIgnoreCase);
+    // Check only the focused HWND's own class. A combo box, toolbar or other
+    // container can host a real edit child and must not exclude its descendants.
+    internal static bool IsNativeCommand(string name) =>
+        name.Equals("Button", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("ScrollBar", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("msctls_trackbar32", StringComparison.OrdinalIgnoreCase) ||
+        name.StartsWith("WindowsForms10.BUTTON.", StringComparison.OrdinalIgnoreCase);
     // Native styles of a standard edit control are authoritative even when its
     // accessibility provider cannot be queried.
-    public static string? EditRefusal(IntPtr hwnd)
-    {
-        if(!IsStandardEdit(ClassName(hwnd)))return null;
-        long style=GetWindowLongPtr(hwnd,-16).ToInt64();
-        return (style&0x800)!=0?"ReadOnly":null;
-    }
+    public static bool EditIsReadOnly(IntPtr hwnd) => (GetWindowLongPtr(hwnd, -16).ToInt64() & 0x800) != 0;
     // Chinese, Japanese and Korean layouts route keystrokes through an IME.
     public static bool ImeLayout(uint thread)=>(GetKeyboardLayout(thread).ToInt64()&0x3ff) is 0x04 or 0x11 or 0x12;
     public static int? ImeControl(IntPtr ime,int command,int value)
@@ -202,66 +212,77 @@ public static class TextDelivery
     private static readonly IsolatedInputQuery queries=new(()=>new UiaProcess());
     public static async Task InitializeAsync()
     { _ = await queries.RunAsync(JsonSerializer.Serialize(new UiaRequest("Ping")),TimeSpan.FromSeconds(5)); }
-    public static ValueTask ShutdownAsync()=>queries.DisposeAsync();
-    private static async Task<(UiaResponse Reply,string Worker)?> Query(UiaRequest request,CancellationToken token,string? worker=null,int timeoutMs=1200)
+    // A hung accessibility provider cannot take the independent copy fallback down
+    // with it. The clipboard worker starts lazily, only on the first copy.
+    private static readonly IsolatedInputQuery clipboardWorker = new(() => new UiaProcess());
+    public static async ValueTask ShutdownAsync()
     {
-        var reply=await queries.RunAsync(JsonSerializer.Serialize(request),TimeSpan.FromMilliseconds(timeoutMs),token,worker);
+        await Task.WhenAll(queries.DisposeAsync().AsTask(), clipboardWorker.DisposeAsync().AsTask());
+    }
+    private static async Task<UiaResponse?> Query(UiaRequest request,CancellationToken token,int timeoutMs=1200)
+    {
+        var worker = request.Operation is "Copy" or "CopyManual" or "PrepareNativePaste" ? clipboardWorker : queries;
+        var reply = await worker.RunAsync(JsonSerializer.Serialize(request), TimeSpan.FromMilliseconds(timeoutMs), token);
         if(reply==null)return null;
-        try{var parsed=JsonSerializer.Deserialize<UiaResponse>(reply.Value);return parsed==null?null:(parsed,reply.Generation);}
+        try{return JsonSerializer.Deserialize<UiaResponse>(reply.Value);}
         catch{return null;}
     }
-    public static async Task ReleaseAsync(InputTarget target)
-    {
-        if(target.WorkerId.Length>0)_ = await Query(new("Release"),CancellationToken.None,target.WorkerId);
-    }
+    // Targets contain only a window snapshot; no accessibility object is retained.
+    public static Task ReleaseAsync(InputTarget target) => Task.CompletedTask;
 
     public static async Task<TargetCapture> CaptureAsync(NativeTarget native,Func<bool> valid,CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var recovered=await InputSafety.RecoverInitialFocusAsync(() =>
+        // A hosted editor can replace its child HWND between the key-down and
+        // the accessibility answer. Re-read the live focus in the anchored window.
+        for (int attempt = 0; attempt < 2 && valid(); attempt++)
         {
-            if(Win32.ObserveWindow(native)==FocusObservation.Changed)return(FocusObservation.Changed,(NativeTarget?)null);
-            return Win32.Observe(native)==FocusObservation.Stable?(FocusObservation.Stable,(NativeTarget?)native):(FocusObservation.Unavailable,(NativeTarget?)null);
-        },valid,token,1000);
-        if(recovered==null)return new(null,"TargetChanged","暂时无法确认原输入位置。");
-        // UIA adds editability and selection information when available.
-        // One bounded attempt keeps a slow or unsupported provider off the normal
-        // recognition path; stable native focus can still accept ordinary Ctrl+V.
-        var result=await Query(new("Capture",native.Window.ToInt64(),native.Focus.ToInt64(),native.Thread,native.Process),token,timeoutMs:400);
-        token.ThrowIfCancellationRequested();
-        // Preserve a positive refusal even if the application moves focus while
-        // the response is returning.
-        if(result is {} denied&&denied.Reply.Code is "Disabled" or "ReadOnly")
-            return new(null,denied.Reply.Code,denied.Reply.Message);
-        if(!valid()||Win32.Observe(native)!=FocusObservation.Stable)
-            return new(null,"TargetChanged","输入位置已变化，完成后将复制识别文字。");
-        if(result is {} response)
-        {
-            if(response.Reply.Code=="Ready")return new(new(native,response.Worker,response.Reply.CaptureId),"Ready",response.Reply.Message);
-            if(response.Reply.Code is not ("Unavailable" or "NotEditable"))
-                return new(null,response.Reply.Code,response.Reply.Message);
+            var current = Win32.Current();
+            if (current == null || current.Window != native.Window || current.Process != native.Process || current.Thread != native.Thread) break;
+            var inspection = await InspectAsync(current, token, 400);
+            token.ThrowIfCancellationRequested();
+            if (Win32.Current() != current) continue;
+            if (!valid()) break;
+            if (inspection is "Restricted" or "AccessUnknown")
+                return new(null, inspection, "Windows 限制访问当前输入窗口。");
+            if (inspection == "CommandControl")
+                return new(null, inspection, "当前焦点在操作控件上。");
+            if (inspection is "ReadOnly" or "Disabled")
+                return new(null, inspection, "当前输入位置只读或已禁用。");
+            if (Win32.Composing(current.Focus))
+                return new(null, "Composing", "当前输入法有未确认的候选词。");
+            return new(new(current, "", ""), "Ready", "已确认当前输入位置。");
         }
-        if(Win32.Composing(native.Focus))return new(null,"Composing","请先确认或取消输入法候选词，再按住说话。");
-        return new(new(native,"",""),"Ready","当前软件使用原生焦点粘贴。");
+        return new(null, "TargetChanged", "输入位置已变化。");
     }
 
-    public static async Task<DeliveryResult> CopyAsync(string text,Func<bool> valid,CancellationToken token)
+    public static Task<DeliveryResult> CopyAsync(string text, Func<bool> valid, CancellationToken token)
+        => CopyAsync(text, valid, token, expectedSequence:null);
+
+    internal static async Task<DeliveryResult> CopyAsync(string text,Func<bool> valid,CancellationToken token,
+        uint? expectedSequence=null, bool manual=false)
     {
-        DeliveryResult Failed(string diagnostic)=>new("CopyFailed","本轮文字未确认复制，剪贴板可能仍是旧内容。请在程序中复制本轮识别文字。") {Diagnostic=diagnostic};
+        DeliveryResult Failed(string diagnostic) => new("CopyFailed", diagnostic switch
+        {
+            "ClipboardChangedBeforeWrite" or "ClipboardChangedAfterCopy" or "ClipboardPayloadChanged"
+                => "剪贴板已变化，请从托盘选择“复制最近结果”重新复制本轮文字。",
+            "ClipboardWriteBusy" or "ClipboardReadBusy"
+                => "剪贴板正被占用。请稍后从托盘选择“复制最近结果”。",
+            _ => "未能确认本轮文字已复制。请从托盘选择“复制最近结果”。"
+        }) {Diagnostic=diagnostic};
         if(!ClipboardPaste.IsSupportedText(text))return Failed("ClipboardTextUnsupported");
         try
         {
             if(token.IsCancellationRequested||!valid())return Failed("CopyCancelledBeforeWrite");
-            uint previous=Win32.GetClipboardSequenceNumber();
-            // Copy never uses an expected worker generation: the clipboard is
-            // independent of UIA targets, and survives a retired capture worker.
-            var result=await Query(new("Copy",Text:text,ClipboardSequence:previous),token,timeoutMs:3000);
-            if(result is not {} response||response.Reply.Code!="Ready"||response.Reply.ClipboardSequence is not uint sequence)
-                return Failed(result?.Reply.Code??"CopyWorkerUnavailable");
+            uint previous = expectedSequence ?? Win32.GetClipboardSequenceNumber();
+            var result=await Query(new(manual ? "CopyManual" : "Copy",Text:text,ClipboardSequence:previous),
+                token,timeoutMs:manual ? 6500 : 4000);
+            if(result is not {} response||response.Code!="Ready"||response.ClipboardSequence is not uint sequence)
+                return Failed(result?.Code??"CopyWorkerUnavailable");
             // Cancellation can race the native clipboard commit. Do not retry or
             // claim that no write occurred when its completion cannot be confirmed.
             if(token.IsCancellationRequested||!valid())return Failed("CopyInterruptedAfterWrite");
-            if(Win32.GetClipboardSequenceNumber()!=sequence)return Failed("ClipboardChangedAfterCopy");
+            if(sequence==0||Win32.GetClipboardSequenceNumber()!=sequence)return Failed("ClipboardChangedAfterCopy");
             return new("Copied","正文已复制，可在输入框中按 Ctrl+V 粘贴。") {ClipboardSequence=sequence,Diagnostic="ClipboardCopied"};
         }
         catch {return Failed("CopyNotConfirmed");}
@@ -286,10 +307,16 @@ public static class TextDelivery
     // Stateless check of whatever is focused now. An unknown provider does not
     // block input; a recognized disabled or read-only control does. Password
     // fields accept input like any other text box.
-    private static async Task<string> InspectAsync(NativeTarget current,CancellationToken token)
+    private static async Task<string> InspectAsync(NativeTarget current, CancellationToken token, int timeoutMs = 600)
     {
-        var result=await Query(new("Inspect",current.Window.ToInt64(),current.Focus.ToInt64(),current.Thread,current.Process),token,timeoutMs:600);
-        return result?.Reply.Code??"Unavailable";
+        if (InputIntegrity.Refusal(current) is { } access) return access;
+        if (!Win32.IsWindowEnabled(current.Focus)) return "Disabled";
+        // Native edit styles are authoritative and need no out-of-process query.
+        string windowClass = Win32.ClassName(current.Focus);
+        if (Win32.IsStandardEdit(windowClass)) return Win32.EditIsReadOnly(current.Focus) ? "ReadOnly" : "Ready";
+        if (Win32.IsNativeCommand(windowClass)) return "CommandControl";
+        var result = await Query(new("Inspect",current.Window.ToInt64(),current.Focus.ToInt64(),current.Thread,current.Process),token,timeoutMs:timeoutMs);
+        return result?.Code ?? "Unavailable";
     }
     private static bool Modified()=>new[]{0x10,0x11,0x12,0x5b,0x5c}.Any(Win32.Down);
     private static async Task<bool> ModifiersReleasedAsync(CancellationToken token)
@@ -312,14 +339,16 @@ public static class TextDelivery
         if(!await ModifiersReleasedAsync(token))return NotTyped("ModifiersHeld");
         var current=await CurrentTargetAsync(target.Native,valid,token);
         if(current==null)return NotTyped("TargetChanged");
-        string inspection=Win32.EditRefusal(current.Focus)??await InspectAsync(current,token);
-        if(inspection is "Disabled" or "ReadOnly")return NotTyped("Target"+inspection);
+        string inspection=await InspectAsync(current,token);
+        if(inspection is "Disabled" or "ReadOnly" or "Restricted" or "AccessUnknown" or "CommandControl")return NotTyped("Target"+inspection);
+        if(Win32.Composing(current.Focus))return NotTyped("Composing");
         if(!valid()||token.IsCancellationRequested)return NotTyped("Interrupted");
         if(Win32.IsStandardEdit(Win32.ClassName(current.Focus)))
         {
             var replaced=await Task.Run(()=>ReplaceSelection(current,text,valid,dispatched));
             if(replaced.State!="Unsupported")return replaced;
         }
+        if(current.CaretOnly)return NotTyped("NoKeyboardFocus");
         if(text.Length>MaxTypedCharacters)return NotTyped("TextTooLong");
         // Line breaks and tabs are keys with application meanings (send a chat
         // message, move focus). Whole-text paste keeps them as text.
@@ -338,20 +367,21 @@ public static class TextDelivery
             if((style&0x4)==0)return NotTyped("EditSingleLine");
             body=body.Replace("\n","\r\n",StringComparison.Ordinal);
         }
-        if(!valid()||Win32.Current()!=current||Modified())return NotTyped("Interrupted");
+        if(!valid()||Win32.Current()!=current||Modified()||Win32.Composing(current.Focus))return NotTyped("Interrupted");
+        if (!Win32.IsWindowEnabled(current.Focus) || Win32.EditIsReadOnly(current.Focus)) return NotTyped("EditUnavailable");
         IntPtr sent=Win32.SendMessageTimeout(current.Focus,0xC2,new IntPtr(1),body,Win32.AbortIfHung,2000,out _);
         if(sent!=IntPtr.Zero)
         {
             dispatched?.Invoke();
             return new("Sent","已直接输入到光标处，剪贴板未改动。",text.Length) {Diagnostic="EditReplaceSelection"};
         }
-        // A timed-out message can still be processed later: never send it again.
-        if(Marshal.GetLastWin32Error()==1460)
-        {
-            dispatched?.Invoke();
-            return new("Unknown","输入结果需要核对，请检查目标内容。不会自动重发。") {Diagnostic="EditReplaceTimeout"};
-        }
-        return NotTyped("EditReplaceRejected");
+        // A stale handle or UIPI refusal is definitive. A timeout, including
+        // drivers that return zero without setting last error, may complete later.
+        int error = Marshal.GetLastWin32Error();
+        if (error is 5 or 1400) return NotTyped("EditReplaceRejected");
+        dispatched?.Invoke();
+        return new("Unknown","输入结果需要核对，请检查目标内容。不会自动重发。")
+            {Diagnostic=error==1460?"EditReplaceTimeout":"EditReplaceUnconfirmed"};
     }
 
     // Other editors receive the text as Unicode key events (VK_PACKET/WM_CHAR) in
@@ -360,10 +390,14 @@ public static class TextDelivery
     {
         // A CJK IME in native mode may convert injected characters into
         // punctuation or candidates. Close it while typing, then restore it.
+        if (!valid() || token.IsCancellationRequested || Win32.Current() != current || Win32.Composing(current.Focus))
+            return NotTyped("Interrupted");
+        uint focusThread = Win32.GetWindowThreadProcessId(current.Focus, out _);
+        if (focusThread == 0) return NotTyped("TargetChanged");
         IntPtr ime=Win32.ImmGetDefaultIMEWnd(current.Focus);
         int? open=ime==IntPtr.Zero?null:Win32.ImeControl(ime,5,0);
         bool reopen=false;
-        if(open is null){if(Win32.ImeLayout(current.Thread))return NotTyped("ImeStateUnknown");}
+        if(open is null){if(Win32.ImeLayout(focusThread))return NotTyped("ImeStateUnknown");}
         else if(open!=0)
         {
             if(Win32.ImeControl(ime,6,0) is null||Win32.ImeControl(ime,5,0)!=0)
@@ -384,10 +418,11 @@ public static class TextDelivery
             {
                 // Release an unmatched key-down; never replay text events.
                 if(count%2==1){try{if(Win32.SendInput(1,[input[count]],Marshal.SizeOf<Win32.Input>())==1)count++;}catch{}}
-                await DrainAsync(current.Focus,before,count);
+                if (reopen) await DrainAsync(current.Focus,before,count);
                 return new("Partial","只输入了部分文字，请核对目标内容。不会自动重发。",(int)count) {Diagnostic="UnicodeInputPartial"};
             }
-            await DrainAsync(current.Focus,before,count);
+            // Only a temporary IME change needs to outlive the queued events.
+            if (reopen) await DrainAsync(current.Focus,before,count);
             return new("Sent","已直接输入到光标处，剪贴板未改动。",(int)count) {Diagnostic=reopen?"UnicodeInputImeClosed":"UnicodeInput"};
         }
         finally
@@ -423,9 +458,10 @@ public static class TextDelivery
         if(!valid()||token.IsCancellationRequested)return new("Blocked","检测到其他操作，文字已保留，可手动复制。");
         var current=await CurrentTargetAsync(target.Native,valid,token);
         if(current==null)return new("Blocked","输入窗口已切换，文字已保留，可手动粘贴。") {Diagnostic="TargetChanged"};
-        string inspection=Win32.EditRefusal(current.Focus)??await InspectAsync(current,token);
-        if(inspection is "Disabled" or "ReadOnly")
+        string inspection=await InspectAsync(current,token);
+        if(inspection is "Disabled" or "ReadOnly" or "Restricted" or "AccessUnknown" or "CommandControl")
             return new("Blocked","当前输入位置不适合自动粘贴，文字已保留，可手动粘贴。") {Diagnostic="Target"+inspection};
+        if(current.CaretOnly)return new("Blocked","当前窗口没有键盘焦点，文字已保留，可手动粘贴。") {Diagnostic="NoKeyboardFocus"};
         if(Win32.Composing(current.Focus))return new("Blocked","输入法仍有未确认的候选词，文字已保留，可手动复制。");
         string diagnostic="PasteNotPrepared";
         bool Uninterrupted()=>valid()&&Win32.Current()==current;
@@ -443,8 +479,8 @@ public static class TextDelivery
                 uint previous=Win32.GetClipboardSequenceNumber();
                 var prepared=await Query(new("PrepareNativePaste",current.Window.ToInt64(),current.Focus.ToInt64(),current.Thread,current.Process,
                     Text:body,ClipboardSequence:previous),cancellation,timeoutMs:3000);
-                diagnostic=prepared?.Reply.Code??"PasteWorkerUnavailable";
-                return prepared is {} response&&response.Reply.Code=="Ready"?response.Reply.ClipboardSequence:null;
+                diagnostic=prepared?.Code??"PasteWorkerUnavailable";
+                return prepared is {} response&&response.Code=="Ready"?response.ClipboardSequence:null;
             },
             sequence=>
             {

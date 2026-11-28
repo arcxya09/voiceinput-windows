@@ -8,10 +8,10 @@ public sealed partial class AppController
     public Task<HistoryExtractionProgress> ExtractAllHistoryAsync(IProgress<HistoryExtractionProgress>? progress,CancellationToken token)
         =>RunExtractionAsync(null,progress,token);
 
-    private async Task<HistoryExtractionProgress> RunExtractionAsync(string? sessionId,IProgress<HistoryExtractionProgress>? progress,CancellationToken token)
+    private async Task<HistoryExtractionProgress> RunExtractionAsync(string? sessionId,IProgress<HistoryExtractionProgress>? progress,CancellationToken token,bool automatic=false)
     {
         if(!await extractionGate.WaitAsync(0,token))throw new InvalidOperationException("另一个词库 AI 任务正在进行，请先完成或取消。");
-        using var cancelled=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token,token);extraction=cancelled;Extracting?.Invoke(true);
+        using var cancelled=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token,token);extraction=cancelled;if(!automatic)Extracting?.Invoke(true);
         try
         {
             await Repository.BarrierAsync();var snap=await SnapshotAsync();
@@ -42,7 +42,7 @@ public sealed partial class AppController
             var result=await worker.RunAsync(progress,cancelled.Token,sessionId:sessionId,maxBatches:sessionId==null?null:5);
             await ReloadTerms();await OnActor(()=>Status(result.Note));return result;
         }
-        finally{extraction=null;extractionGate.Release();Extracting?.Invoke(false);}
+        finally{extraction=null;if(!automatic)Extracting?.Invoke(false);extractionGate.Release();}
     }
 
     private async Task<ExtractionCommit> CommitHistoryBatchAsync(SessionData source,IReadOnlyList<ExtractionSlice> slices,IReadOnlyList<TermData> candidates,CancellationToken token)

@@ -191,8 +191,8 @@ public sealed class PushToTalkService : IAsyncDisposable, IVoicePreviewEvents
             if(current==null||current.Focus==IntPtr.Zero)return (FocusObservation.Unavailable,(NativeTarget?)null);
             if(current.Window!=anchor.Window||current.Thread!=anchor.Thread||current.Process!=anchor.Process)
                 return (FocusObservation.Changed,(NativeTarget?)null);
-            // Focus may still be settling while the window activates at key-down.
-            if(anchor.Focus!=IntPtr.Zero&&current.Focus!=anchor.Focus)return (FocusObservation.Unavailable,(NativeTarget?)null);
+            // The editor can recreate its child control during activation.
+            // The foreground window, thread and process still match the anchor.
             return (FocusObservation.Stable,(NativeTarget?)current);
         },()=>CanContinue(t),t.Cancel.Token,1000);
         if(native==null)return Manual(anchor.Focus==IntPtr.Zero?"未检测到可靠的输入焦点，已继续听写；完成后自动复制。":"输入位置暂不可用，已继续听写；完成后自动复制。",
@@ -201,7 +201,7 @@ public sealed class PushToTalkService : IAsyncDisposable, IVoicePreviewEvents
         var result=await TextDelivery.CaptureAsync(native,()=>CanContinue(t),t.Cancel.Token);
         if(result.Target!=null){t.TargetCaptured=true;return result;}
         t.Cancel.Token.ThrowIfCancellationRequested();
-        return Manual("当前输入位置不适合自动粘贴，已继续听写；完成后自动复制。","TargetNotEditable");
+        return Manual(result.Message+"已继续听写，完成后自动复制。",result.Code);
     }
     private async Task Run(Turn t)
     {
@@ -230,6 +230,7 @@ public sealed class PushToTalkService : IAsyncDisposable, IVoicePreviewEvents
                 bool Valid()=>CanContinue(t);
                 bool Eligible()=>Valid()&&activity.Matches(t.ActivityVersion)&&!t.ManualDelivery;
                 DeliveryResult? typed=null;
+                uint? clipboardBeforeTyping = null;
                 // Direct input first: it inserts at the caret without touching the
                 // clipboard. Only a result that guarantees nothing was sent may fall
                 // back to paste; anything else must never be delivered twice.
@@ -237,6 +238,7 @@ public sealed class PushToTalkService : IAsyncDisposable, IVoicePreviewEvents
                 {
                     await controller.SetDeliveryAsync("Sending","正在输入…",turnId:t.Id);
                     long typingAt=Environment.TickCount64;
+                    clipboardBeforeTyping = Win32.GetClipboardSequenceNumber();
                     typed=await TextDelivery.TypeAsync(target,text,Eligible,t.Cancel.Token,()=>t.DeliveryDispatched=true);
                     t.PasteMs=Math.Max(0,Environment.TickCount64-typingAt);
                     LogTurn("DirectInputCompleted",t,fields:[("State",AppController.LogDeliveryState(typed.State)),
@@ -250,12 +252,14 @@ public sealed class PushToTalkService : IAsyncDisposable, IVoicePreviewEvents
                     // the clipboard for a manual fix, but never paste it as well.
                     t.DeliveryDispatched=true;
                     long copyingAt=Environment.TickCount64;
-                    var recovery=await TextDelivery.CopyAsync(text,()=>true,CancellationToken.None);
+                    // A slow editor can acknowledge direct input after the user has
+                    // already made a new copy elsewhere. Keep that newer clipboard.
+                    var recovery=await TextDelivery.CopyAsync(text,()=>true,CancellationToken.None,clipboardBeforeTyping);
                     t.CopyMs=Math.Max(0,Environment.TickCount64-copyingAt);
                     LogTurn("CopyCompleted",t,fields:[("State",AppController.LogDeliveryState(recovery.State)),
                         ("Diagnostic",recovery.Diagnostic),("ElapsedMs",t.CopyMs)]);
                     result=new(typed.State=="Partial"?"Partial":"Unknown",typed.Message+(recovery.State=="Copied"
-                        ?"完整正文已复制，可用于手动修正。":"请在程序中复制本轮识别文字。"),typed.Accepted) {Diagnostic=typed.Diagnostic};
+                        ?"完整正文已复制，可用于手动修正。":recovery.Message),typed.Accepted) {Diagnostic=typed.Diagnostic};
                 }
                 else
                 {
@@ -279,9 +283,18 @@ public sealed class PushToTalkService : IAsyncDisposable, IVoicePreviewEvents
                             ("Diagnostic",pasted.Diagnostic),("AcceptedInputEvents",pasted.Accepted),("ElapsedMs",t.PasteMs)]);
                         // A blocked paste does not undo the successful copy. A changed
                         // clipboard must not be described as still containing our text.
-                        result=pasted.State=="Blocked"&&result.ClipboardSequence==Win32.GetClipboardSequenceNumber()
-                            ?result with{Message="文字已复制，未自动粘贴；可在目标输入框按 Ctrl+V。",Diagnostic=pasted.Diagnostic}
-                            :pasted;
+                        if (pasted.State == "Blocked")
+                        {
+                            if (result.ClipboardSequence == Win32.GetClipboardSequenceNumber())
+                            {
+                                string message = pasted.Diagnostic is "TargetRestricted" or "TargetAccessUnknown"
+                                    ? "本轮文字已复制，请在目标窗口按 Ctrl+V。Windows 权限限制了自动输入。"
+                                    : "本轮文字已复制，可在目标输入框按 Ctrl+V。";
+                                result = result with {Message=message, Diagnostic=pasted.Diagnostic};
+                            }
+                            else result = pasted with {Message="剪贴板已变化，本轮未粘贴。可从托盘选择“复制最近结果”。"};
+                        }
+                        else result = pasted;
                     }
                 }
             }

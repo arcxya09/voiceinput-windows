@@ -290,8 +290,22 @@ PRAGMA user_version=3;
         foreach(var term in all.Where(t=>t.Evidence.Any(remove)))
         {
             var keep=term.Evidence.Where(e=>!remove(e)).ToList();
-            if(keep.Count==0&&term.Origin is ("Extracted" or "Predicted")){Tombstone(c,"term",term.Id);using var cmd=Command(c,"DELETE FROM terms WHERE id=$id",("$id",term.Id));cmd.ExecuteNonQuery();}
-            else{var changed=term with{Evidence=keep,Revision=term.Revision+1};using var cmd=Command(c,"UPDATE terms SET payload=$b,revision=$v WHERE id=$id",("$b",Pack(changed)),("$v",changed.Revision),("$id",term.Id));cmd.ExecuteNonQuery();}
+            bool inferred = term.PredictionHeardForm.Length > 0;
+            if (term.Origin == "Extracted" && keep.Count == 0 ||
+                term.Origin == "Predicted" && term.State != TermState.Disabled && (keep.Count == 0 || inferred))
+            {
+                Tombstone(c, "term", term.Id);
+                using var delete = Command(c, "DELETE FROM terms WHERE id=$id", ("$id", term.Id));
+                delete.ExecuteNonQuery();
+                continue;
+            }
+            // A confirmed or disabled spelling is a user decision. Drop the
+            // model's explanation and heard form when its evidence is withdrawn.
+            var changed = term with { Evidence = keep, Revision = term.Revision + 1 };
+            if (inferred || term.Origin == "Predicted" && keep.Count == 0)
+                changed = ClearPrediction(changed);
+            using var update = Command(c, "UPDATE terms SET payload=$b,revision=$v WHERE id=$id", ("$b", Pack(changed)), ("$v", changed.Revision), ("$id", changed.Id));
+            update.ExecuteNonQuery();
         }
     }
     public async Task DeleteProjectAsync(string project)

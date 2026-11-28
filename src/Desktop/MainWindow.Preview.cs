@@ -13,12 +13,15 @@ public partial class MainWindow
     {
         source.TurnStarted += turnId => UI(() =>
         {
-            if (voicePreview.Begin(turnId)) overlay.BeginTurn();
+            if (!voicePreview.Begin(turnId)) return;
+            UpdateRenderInterval();
+            overlay.BeginTurn();
         });
         source.TurnCompleted += result => UI(() =>
         {
             if (voicePreview.Complete(result) is not { } frame) return;
             ShowPreviewFrame(frame);
+            UpdateRenderInterval();
             StatusText.Text = frame.Status;
         });
         source.Notice += notice => UI(() =>

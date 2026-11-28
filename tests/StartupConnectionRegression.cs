@@ -64,6 +64,60 @@ static class StartupConnectionRegression
             }
         });
 
+        await test("识别服务在录音中或尾包还在排队时提前结束任务，保留确认文字并报告失败", async () =>
+        {
+            foreach (bool finishQueued in new[] { false, true })
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                var socket = new StartupSocket { HoldPcmWrite = Gate().Task };
+                var events = new ConcurrentQueue<AsrEvent>();
+                var interrupted = Gate();
+                await using var client = new BailianClient(e =>
+                {
+                    events.Enqueue(e);
+                    if (e.Event == "connection-failed") interrupted.TrySetResult();
+                    return Task.CompletedTask;
+                }, socket, (_, _, _) => Task.CompletedTask);
+                socket.AllowStarted.SetResult();
+                await client.StartAsync(new() { LegacyEndpoint = true }, "TEST_ONLY", [], deadline.Token);
+                await client.AudioAsync([1, 0], deadline.Token);
+                await socket.Script.FirstPcm.Task.WaitAsync(deadline.Token);
+                await client.AudioAsync([2, 0], deadline.Token);
+                Task? finish = finishQueued ? client.FinishAsync(deadline.Token) : null;
+                socket.Script.FinishFromServer();
+
+                await interrupted.Task.WaitAsync(deadline.Token);
+                try { await (finish ?? client.FinishAsync(deadline.Token)); throw new Exception("提前结束的任务被报告为成功。"); }
+                catch (ProviderException error) { Check(error.Message.Contains("提前结束"), "服务端提前结束原因丢失。"); }
+                Check(events.Any(e => e.Final && e.Text == socket.Script.FinalText) && events.All(e => e.Event != "task-finished"),
+                    "已确认的文字丢失或提前关闭的任务被当成完整结果。");
+                Check(socket.Script.Pcm.Count == 1 && !socket.Script.Actions.Contains("finish-task"), "失败后仍然发送了排队的音频或结束命令。");
+            }
+        });
+
+        await test("结束响应与最后一次发送并发，发送失败时不把任务封为完整", async () =>
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            var write = Gate(); var finalReceived = Gate();
+            var socket = new StartupSocket { HoldFinishWrite = write.Task };
+            var events = new ConcurrentQueue<AsrEvent>();
+            await using var client = new BailianClient(e =>
+            {
+                events.Enqueue(e);
+                if (e.Final) finalReceived.TrySetResult();
+                return Task.CompletedTask;
+            }, socket, (_, _, _) => Task.CompletedTask);
+            socket.AllowStarted.SetResult();
+            await client.StartAsync(new() { LegacyEndpoint = true }, "TEST_ONLY", [], deadline.Token);
+            var finish = client.FinishAsync(deadline.Token);
+            await finalReceived.Task.WaitAsync(deadline.Token);
+            var failure = new ProviderException("结束命令发送失败");
+            write.SetException(failure);
+            try { await finish; throw new Exception("写入结束命令失败后仍报告成功。"); }
+            catch (ProviderException error) { Check(ReferenceEquals(failure, error), "结束失败的首个原因被覆盖。"); }
+            Check(events.All(e => e.Event != "task-finished"), "结束命令发送失败前就已封存完整识别任务。");
+        });
+
         await test("2.1.4 词库准备失败立即中止未完成或已建立的连接，并保留原始本地错误", async () =>
         {
             foreach (bool connected in new[] { false, true })
@@ -190,6 +244,7 @@ static class StartupConnectionRegression
         internal readonly ScriptedSocket Script = new();
         internal readonly TaskCompletionSource AllowStarted = Gate();
         internal readonly TaskCompletionSource RunSent = Gate();
+        internal Task? HoldPcmWrite, HoldFinishWrite;
         internal byte[]? RunPayload;
         public override WebSocketCloseStatus? CloseStatus => Script.CloseStatus;
         public override string? CloseStatusDescription => Script.CloseStatusDescription;
@@ -201,15 +256,17 @@ static class StartupConnectionRegression
         public override Task CloseOutputAsync(WebSocketCloseStatus status, string? description, CancellationToken token) => Script.CloseOutputAsync(status, description, token);
         public override async Task SendAsync(ArraySegment<byte> buffer, WebSocketMessageType type, bool end, CancellationToken token)
         {
-            bool run = false;
+            string? action = null;
             if (type == WebSocketMessageType.Text)
             {
                 using var doc = JsonDocument.Parse(buffer.AsMemory());
-                run = doc.RootElement.GetProperty("header").GetProperty("action").GetString() == "run-task";
+                action = doc.RootElement.GetProperty("header").GetProperty("action").GetString();
             }
-            if (run) RunPayload = buffer.ToArray();
+            if (action == "run-task") RunPayload = buffer.ToArray();
             await Script.SendAsync(buffer, type, end, token);
-            if (run) RunSent.TrySetResult();
+            if (type == WebSocketMessageType.Binary && HoldPcmWrite != null) await HoldPcmWrite.WaitAsync(token);
+            if (action == "finish-task" && HoldFinishWrite != null) await HoldFinishWrite.WaitAsync(token);
+            if (action == "run-task") RunSent.TrySetResult();
         }
         public override async Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken token)
         {

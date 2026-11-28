@@ -228,12 +228,13 @@
                                     <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
                                 <local:ResponsivePanel Spacing="8">
-                                    <TextBox x:Name="TermQuery" Width="230" PlaceholderText="筛选词条" TextChanged="TermFilter_Changed" AutomationProperties.Name="筛选词条"/>
+                                    <TextBox x:Name="TermQuery" Width="230" PlaceholderText="按词条或识别原文筛选" TextChanged="TermFilter_Changed" AutomationProperties.Name="筛选词条"/>
                                     <ComboBox x:Name="TermFilter" Width="130" SelectedIndex="0" SelectionChanged="TermFilter_Changed" HorizontalAlignment="Stretch" AutomationProperties.Name="词条状态">
                                         <ComboBoxItem Content="全部词条"/>
                                         <ComboBoxItem Content="已启用"/>
                                         <ComboBoxItem Content="待确认"/>
                                         <ComboBoxItem Content="已禁用"/>
+                                        <ComboBoxItem Content="听写易混词"/>
                                     </ComboBox>
                                     <Button Content="添加" Style="{StaticResource AccentButtonStyle}" Click="TermAdd_Click"/>
                                     <Button x:Name="TermEditButton" IsEnabled="False" Content="编辑" Click="TermEdit_Click"/>
@@ -256,9 +257,9 @@
                                 <local:ResponsivePanel Grid.Row="1" Spacing="8">
                                     <Button x:Name="ExtractButton" Content="整理当前会话词条" Click="Extract_Click"/>
                                     <Button Content="取消整理" Click="ExtractCancel_Click"/>
-                                    <Button Content="更新领域词库" Click="DomainRefresh_Click"/>
+                                    <Button x:Name="DomainRefreshButton" Content="设置听写学习" Click="DomainRefresh_Click"/>
                                     <Button Content="查看领域分析" Click="DomainReport_Click"/>
-                                    <TextBlock MaxWidth="420" Text="历史提取词需确认；智能预测词低权重试用，下轮生效。" Style="{StaticResource SecondaryText}" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                    <TextBlock MaxWidth="420" Text="用“听写易混词”筛选历史推测的写法。选中词条后可查看来源、确认或禁用。" Style="{StaticResource SecondaryText}" VerticalAlignment="Center" Margin="8,0,0,0"/>
                                 </local:ResponsivePanel>
                                 <Border Grid.Row="2" Style="{StaticResource Card}" Padding="4">
                                     <ListView x:Name="TermsGrid" SelectionChanged="UiSelection_Changed" SelectionMode="Multiple" IsMultiSelectCheckBoxEnabled="True" DoubleTapped="TermEdit_Click" ItemContainerStyle="{StaticResource StretchListItem}" AutomationProperties.Name="词库词条">
@@ -495,7 +496,7 @@
                                         <StackPanel Spacing="12">
                                             <TextBlock Text="上屏方式" Style="{StaticResource SectionTitle}"/>
                                             <CheckBox x:Name="DirectInputBox" Content="直接输入到光标处，不占用剪贴板"/>
-                                            <TextBlock Text="标准文本框直接替换选区，其他软件按字符输入，期间临时关闭目标输入法以免候选词干扰。多行正文、特殊控件或直接输入不可用时，自动改用整段粘贴。关闭后始终使用粘贴。" Style="{StaticResource SecondaryText}"/>
+                                            <TextBlock Text="标准文本框在光标处直接插入。其他可编辑窗口优先按字符输入，需要时整段粘贴。管理员窗口或无法确认输入位置时，程序会复制本轮正文供手动粘贴。" Style="{StaticResource SecondaryText}"/>
                                         </StackPanel>
                                     </Border>
                                     <Border Style="{StaticResource Card}">
@@ -618,8 +619,8 @@
                                             <TextBlock Text="AI 词条整理" Style="{StaticResource SectionTitle}" Margin="0,0,0,2"/>
                                             <CheckBox x:Name="LearningBox" Content="允许词条整理（新会话默认）"/>
                                             <CheckBox x:Name="AutoExtractBox" Content="停止后自动提取原文词条（待确认）"/>
-                                            <CheckBox x:Name="DomainLexiconBox"><TextBlock Text="智能领域词库：根据历史预测易错词，后台更新并低权重试用" TextWrapping="Wrap"/></CheckBox>
-                                            <TextBlock Text="开启后，将本项目近期及较早的部分历史文本发送给 DeepSeek，识别话题并生成少量相关易错词。模型预测不代表实测错误；不依赖其他软件中的修改记录。可在词库查看依据、禁用或删除，关闭此项即停止预测词注入。" Style="{StaticResource SecondaryText}"/>
+                                            <CheckBox x:Name="DomainLexiconBox"><TextBlock Text="智能领域词库：从过往听写中学习易混词" TextWrapping="Wrap"/></CheckBox>
+                                            <TextBlock Text="开启后，DeepSeek 会分析本项目已允许学习的听写片段，结合不同会话的上下文推测易混词的写法。候选词会以低权重提示后续识别，原有正文保持原样。可在词库中查看引用的原文、确认或禁用候选词。" Style="{StaticResource SecondaryText}"/>
                                             <TextBox x:Name="BudgetBox" Header="每日词库 AI Token 预算（UTC）" MaxWidth="400" HorizontalAlignment="Left" Margin="0,4,0,4"/>
                                             <TextBlock Text="已有会话可在“听写”页面单独设置整理许可。原文提取生成待确认候选；智能领域词库自动低权重试用。两者共用每日预算，按 UTC 日期重置。" Style="{StaticResource SecondaryText}"/>
                                         </StackPanel>

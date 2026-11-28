@@ -84,6 +84,7 @@ public partial class MainWindow
             PageTitle.Text = new[] { "听写", "历史记录", "词库", "设置", "帮助" }[index];
             Navigation.SelectedItem = Navigation.MenuItems.Concat(Navigation.FooterMenuItems)
                 .OfType<NavigationViewItem>().FirstOrDefault(item => item.Tag?.ToString() == index.ToString());
+            if (index == 2) RefreshVisibleVocabulary();
             if (index == 3) RefreshStartupSettings();
         }
         finally { selectingPage = false; }

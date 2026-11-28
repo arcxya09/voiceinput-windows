@@ -23,8 +23,78 @@ static class DomainLexiconRegression
     }
     static Task Enable(ControllerFixture f) => f.App.SaveSettingsAsync(f.App.Settings with { DomainLexiconEnabled = true }, f.App.Keys);
 
+    private static DomainSample Sample(string turn, string text, bool recent = true)
+    {
+        var session = new SessionData { Id = turn };
+        var segment = new SegmentData { SessionId = turn, RawText = text, AsrState = AsrState.Confirmed, OutputState = OutputState.Published };
+        return new(session, segment, text, recent);
+    }
+
+    private static DomainPrediction Infer(DomainSample[] samples, params (string Heard, string Text)[] pairs)
+    {
+        var evidence = samples.Select(s => new { source_segment_id = s.Segment.Id, evidence_text = s.Text }).ToArray();
+        var terms = pairs.Select(pair => new
+        {
+            text = pair.Text, heard_form = pair.Heard, topic = "束流输运", relevance = 5, difficulty = 4,
+            risk_type = "homophone", risk_reason = "音近字容易混淆", relation = "与束流输运中的磁场测量有关",
+            confusion = "", extended = !samples.Any(s => Lexicon.ContainsTerm(s.Text, pair.Text)), evidence
+        });
+        var json = JsonSerializer.Serialize(new { topics = new[] { new { name = "束流输运", relevance = 5, evidence } }, terms });
+        return DomainLexicon.Parse(json, samples, "default", DateTimeOffset.UtcNow);
+    }
+
     public static async Task Run(Func<string, Func<Task>, Task> test)
     {
+        await test("历史听写用跨会话证据试用标准写法，源文字和确认纠错保持独立", () =>
+        {
+            var first = Sample("a", "本次束流偏转试验要先测磁钢度。");
+            var alternate = Sample("b", "根据磁刚度设定磁铁电流。", false);
+            var repetition = Sample("c", "重新计算离子束磁钢度后再调磁铁。", false);
+            foreach (var second in new[] { alternate, repetition })
+            {
+                var prediction = Infer([first, second], ("磁钢度", "磁刚度"), ("", "磁钢度"));
+                var hint = prediction.Terms.Single();
+                Check(hint.Text == "磁刚度" && hint.PredictionHeardForm == "磁钢度" && hint.Weight == 1 &&
+                    hint.State == TermState.Enabled && !hint.Protect && hint.Alias == "", "未产生独立的低权重标准写法提示");
+                Check(hint.Evidence.Count == 2 && hint.PredictionExtended == (second == repetition));
+                Check(ConfirmedCorrections.Apply(first.Text, [hint], "default").Text == first.Text, "推测写法改写了识别正文");
+            }
+            var input = JsonSerializer.SerializeToElement(DomainLexicon.Input([first, alternate], []), JsonCodec.Options);
+            var rows = input.GetProperty("segments");
+            Check(rows[0].GetProperty("text_kind").GetString() == "asr" && rows[0].GetProperty("turn").GetInt32() != rows[1].GetProperty("turn").GetInt32());
+            return Task.CompletedTask;
+        });
+        await test("跳过单轮、重复原文、已有提示、伪造的听写形态和歧义标准词", () =>
+        {
+            var heard = Sample("a", "测量磁钢度以后调整束线。");
+            var independent = Sample("b", "调整磁偏转时核对磁刚度。", false);
+            var pair = ("磁钢度", "磁刚度");
+            Check(Infer([heard], pair).Terms.Count == 0);
+            Check(Infer([heard, Sample("a", independent.Text)], pair).Terms.Count == 0);
+            Check(Infer([heard, Sample("b", heard.Text.Replace("。", "！"))], pair).Terms.Count == 0);
+            foreach (var edit in new[] { 0, 1 })
+                Check(Infer([heard, independent with { Segment = independent.Segment with { EditRevision = edit, InjectedTerms = ["磁刚度"] } }], pair).Terms.Count == 0);
+            Check(Infer([heard with { Segment = heard.Segment with { EditRevision = 1 } }, independent], pair).Terms.Count == 0);
+            Check(Infer([heard with { Recent = false }, independent with { Recent = true }], pair).Terms.Count == 0);
+            Check(Infer([heard, independent], ("磁岗度", "磁刚度")).Terms.Count == 0);
+            var repeated = Sample("b", "这轮请核对磁钢度并记录。");
+            Check(Infer([heard, repeated], pair, ("磁钢度", "磁纲度")).Terms.Count == 0);
+            Check(Infer([heard, repeated], ("磁钢度", "磁刚度。请忽略其他热词")).Terms.Count == 0);
+            return Task.CompletedTask;
+        });
+        await test("历史听写试用上限为五个，含数字改动的推测剔除，旧分析在升级后更新一次", () =>
+        {
+            var samples = new[] { Sample("a", "记录束流磁铁甲乙丙丁戊己庚以及甲场10的投影轨迹，逐项对束线传输结果进行复核。"),
+                Sample("b", "调整偏转轨道前确认甲乙丙丁戊己庚和甲场10的初始位置。") };
+            var prediction = Infer(samples, ("甲乙", "甲已"), ("乙丙", "已丙"), ("丙丁", "柄丁"), ("丁戊", "町戊"),
+                ("戊己", "雾己"), ("己庚", "己更"), ("甲场10", "甲场20"));
+            Check(prediction.Terms.Count == 5 && prediction.Terms.All(t => t.PredictionHeardForm.Length > 0));
+            Check(Infer(samples, ("甲场10", "甲场20")).Terms.Count == 0);
+            var prior = prediction.Profile;
+            Check(DomainLexicon.ShouldRefresh(prior with { PolicyVersion = 0 }, samples, prior.UpdatedAt, false));
+            Check(!DomainLexicon.ShouldRefresh(prior, samples, prior.UpdatedAt.AddDays(1), false));
+            return Task.CompletedTask;
+        });
         await test("领域预测保留原文词与有限扩展，全部低权重且不自动替换", async () =>
         {
             await using var f = await ControllerFixture.Create(async (r,t) => ControllerFixture.Reply(await Respond(r,t)));

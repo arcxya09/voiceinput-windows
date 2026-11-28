@@ -21,19 +21,25 @@ public sealed partial class MemoryRepository
         for (int i = 0; i < sessions.Count; i++)
         {
             token.ThrowIfCancellationRequested(); var session = sessions[i]; bool recent = i < 12;
-            int budget = recent ? recentBudget : olderBudget; if (budget <= 0) continue;
+            // Give each remaining turn a share. Long early turns must not consume
+            // all the evidence before a different utterance can corroborate it.
+            int remaining = recent ? Math.Min(12, sessions.Count) - i : sessions.Count - i;
+            int groupBudget = recent ? recentBudget : olderBudget;
+            int share = (groupBudget + remaining - 1) / remaining;
+            if (share <= 0) continue;
+            int budget = share;
             using var query = Command(c, "SELECT payload FROM segments WHERE session=$s ORDER BY task_order DESC,sentence DESC LIMIT 8", ("$s", session.Id));
             using var reader = query.ExecuteReader(); int taken = 0;
             while (reader.Read() && taken < 2 && budget > 0)
             {
                 var segment = Unpack<SegmentData>((byte[])reader[0]);
-                if (segment.AsrState != AsrState.Confirmed || segment.OutputState != OutputState.Published) continue;
+                if (segment.SupersededByAsrReview || segment.AsrState != AsrState.Confirmed || segment.OutputState != OutputState.Published) continue;
                 // Exclude generated polish/corrections; only raw speech or a user's saved revision supplies text.
                 string text = JsonCodec.Take(segment.EditRevision > 0 ? segment.FinalText : segment.RawText, Math.Min(recent ? 500 : 200, budget));
                 if (string.IsNullOrWhiteSpace(text)) continue;
                 result.Add(new(session, segment, text, recent)); budget -= JsonCodec.Count(text); taken++;
             }
-            if (recent) recentBudget = budget; else olderBudget = budget;
+            if (recent) recentBudget -= share - budget; else olderBudget -= share - budget;
         }
         return result;
     }, token);
@@ -54,23 +60,30 @@ public sealed partial class MemoryRepository
                 string text = segment.EditRevision > 0 ? segment.FinalText : segment.RawText;
                 if (!session.AllowLearning || session.ProjectId != project || session.LearningRevision != source.Session.LearningRevision
                     || segment.SourceRevision != source.Segment.SourceRevision || segment.EditRevision != source.Segment.EditRevision
-                    || segment.AsrState != AsrState.Confirmed || segment.OutputState != OutputState.Published || !text.StartsWith(source.Text, StringComparison.Ordinal))
+                    || segment.SupersededByAsrReview || segment.AsrState != AsrState.Confirmed || segment.OutputState != OutputState.Published
+                    || !text.StartsWith(source.Text, StringComparison.Ordinal) || !segment.InjectedTerms.SequenceEqual(source.Segment.InjectedTerms))
                     throw new InvalidOperationException("领域分析期间历史或学习许可已变化，请重新分析。");
             }
             var existing = ReadTerms(c, project); var blocked = new HashSet<string>(StringComparer.Ordinal);
             using (var query = Command(c, "SELECT payload FROM suppression WHERE scope=$p OR scope='*'", ("$p", project)))
             using (var reader = query.ExecuteReader()) while (reader.Read()) blocked.Add(Unpack<string>((byte[])reader[0]).Split('\n', 2)[^1]);
-            var global = ReadTerms(c, "*").Select(t => t.Text).ToHashSet(StringComparer.Ordinal);
+            var globalTerms = ReadTerms(c, "*");
+            var global = globalTerms.Select(t => Lexicon.WordKey(t.Text)).ToHashSet(StringComparer.Ordinal);
+            var personal = existing.Concat(globalTerms).Where(t => t.Origin != "Predicted" && t.State == TermState.Enabled)
+                .Select(t => Lexicon.WordKey(t.Text)).ToHashSet(StringComparer.Ordinal);
             var active = new List<string>();
             foreach (var candidate in prediction.Terms)
             {
                 candidate.Validate();
+                if (candidate.PredictionHeardForm.Length > 0 && !DomainLexicon.HasConfusionEvidence(candidate, sources))
+                    throw new InvalidOperationException("疑似误识缺少来自不同会话的原文依据。");
                 if (candidate.Origin != "Predicted" || candidate.Scope != project || candidate.Alias.Length != 0 || candidate.Protect || candidate.Weight != 1
                     || candidate.Evidence.Count == 0 || candidate.Evidence.Any(e => !sources.Any(s => s.Session.Id == e.SessionId && s.Segment.Id == e.SegmentId
                         && s.Segment.SourceRevision == e.SourceRevision && s.Segment.EditRevision == e.EditRevision && e.Quote.Length >= 4 && s.Text.Contains(e.Quote, StringComparison.Ordinal))))
                     throw new InvalidOperationException("领域词条来源验证失败。");
                 var old = existing.FirstOrDefault(t => Lexicon.SameWord(t.Text, candidate.Text));
-                if (blocked.Contains(candidate.Text) || global.Contains(candidate.Text) || old != null && (old.State == TermState.Disabled || old.Origin != "Predicted")) continue;
+                if (candidate.PredictionHeardForm.Length > 0 && personal.Contains(Lexicon.WordKey(candidate.PredictionHeardForm))) continue;
+                if (blocked.Contains(Lexicon.WordKey(candidate.Text)) || global.Contains(Lexicon.WordKey(candidate.Text)) || old != null && (old.State == TermState.Disabled || old.Origin != "Predicted")) continue;
                 if (old == null && existing.Count >= 5000) continue;
                 var saved = candidate with { Id = old?.Id ?? candidate.Id, Revision = (old?.Revision ?? 0) + 1 };
                 SaveTerm(c, saved); existing.RemoveAll(t => t.Id == saved.Id); existing.Add(saved); active.Add(saved.Text); count++;

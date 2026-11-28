@@ -5,20 +5,39 @@ namespace RealtimeTranscription.Desktop;
 public sealed partial class AppController
 {
     private IReadOnlyList<TermData> approvedCorrections=[];
+    private IEnumerable<TermData> EligibleTerms(DateTimeOffset at)
+    {
+        if (!MemoryAvailable || !Settings.UseLexicon) return [];
+        var scoped = terms.Where(t => t.Scope == Settings.ProjectId || t.Scope == "*");
+        var personal = scoped.Where(t => t.Origin != "Predicted" && t.State == TermState.Enabled);
+        if (!Settings.DomainLexiconEnabled || !Settings.SaveMemory || !Settings.AllowLearning) return personal;
+
+        var personalWords = personal.Select(t => Lexicon.WordKey(t.Text)).ToHashSet(StringComparer.Ordinal);
+        var globalWords = scoped.Where(t => t.Scope == "*").Select(t => Lexicon.WordKey(t.Text)).ToHashSet(StringComparer.Ordinal);
+        var predicted = scoped.Where(t => t.Origin == "Predicted" && t.State == TermState.Enabled
+            && DomainLexicon.Active(t, domainProfile, at) && !globalWords.Contains(Lexicon.WordKey(t.Text)) && !personalWords.Contains(Lexicon.WordKey(t.Text))
+            && !personalWords.Contains(Lexicon.WordKey(t.PredictionHeardForm)));
+        return personal.Concat(predicted);
+    }
+
     public IReadOnlyList<TermData> NextHotwords()
     {
-        if(!MemoryAvailable||!Settings.UseLexicon)return [];
-        var at=DateTimeOffset.UtcNow;
-        IEnumerable<TermData> candidates=Settings.DynamicLexicon?terms:terms.Select(t=>t with{UsageCount=0,CorrectionCount=0,LastUsedAt=null,LastCorrectedAt=null});
-        var manual=Lexicon.Select(candidates.Where(t=>t.Origin!="Predicted"),Settings.ProjectId,at);
-        var predicted=Settings.DomainLexiconEnabled&&Settings.SaveMemory&&Settings.AllowLearning
-            ? terms.Where(t=>t.Origin=="Predicted"&&t.State==TermState.Enabled&&DomainLexicon.Active(t,domainProfile,at))
-                .OrderByDescending(DomainLexicon.Score).ThenBy(t=>t.Text,StringComparer.Ordinal).Take(20).Select(t=>t with{Weight=1}).ToArray():[];
-        var selected=manual.Take(200-predicted.Length).Select(t=>t with{Weight=Settings.DynamicLexicon?Lexicon.EffectiveWeight(t,at):t.Weight});
-        return selected.Concat(predicted).DistinctBy(t=>Lexicon.WordKey(t.Text)).ToArray();
+        const int limit = 200;
+        var at = DateTimeOffset.UtcNow;
+        var eligible = EligibleTerms(at).ToArray();
+        var candidates = eligible.Where(t => t.Origin != "Predicted");
+        if (!Settings.DynamicLexicon) candidates = candidates.Select(t => t with { UsageCount = 0, CorrectionCount = 0, LastUsedAt = null, LastCorrectedAt = null });
+        var manual = Lexicon.Select(candidates, Settings.ProjectId, at);
+        int pinned = manual.Count(t => t.Pinned);
+        var predicted = eligible.Where(t => t.Origin == "Predicted").OrderByDescending(DomainLexicon.Score)
+            .ThenBy(t => t.Text, StringComparer.Ordinal).Take(Math.Min(20, limit - pinned)).Select(t => t with { Weight = 1 }).ToArray();
+        int ordinarySlots = limit - predicted.Length - pinned;
+        var ordinary = manual.Where(t => !t.Pinned).Take(ordinarySlots).Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
+        return manual.Where(t => t.Pinned || ordinary.Contains(t.Id))
+            .Select(t => t with { Weight = Settings.DynamicLexicon ? Lexicon.EffectiveWeight(t, at) : t.Weight }).Concat(predicted).ToArray();
     }
-    private int EligibleHotwords()=>terms.Where(t=>t.State==TermState.Enabled&&(t.Scope=="*"||t.Scope==Settings.ProjectId))
-        .Select(t=>TermGenerationRules.Normalize(t.Text)).Distinct(StringComparer.Ordinal).Count();
+    private int EligibleHotwords() => EligibleTerms(DateTimeOffset.UtcNow).Select(t => Lexicon.WordKey(t.Text)).Distinct(StringComparer.Ordinal).Count();
+
     public async Task<string> LexiconReportAsync()
     {
         var snapshot=await SnapshotAsync();var s=snapshot.Session;

@@ -94,7 +94,8 @@ internal static class InputDeliverySmoke
         using var plain = new PlainEditor(probe) { Multiline = true, Dock = Forms.DockStyle.Fill };
         using var rich = new RichEditor(probe) { Dock = Forms.DockStyle.Fill, Visible = false, DetectUrls = false };
         using var custom = new CustomEditor(probe) { Dock = Forms.DockStyle.Fill, Visible = false };
-        form.Controls.Add(plain); form.Controls.Add(rich); form.Controls.Add(custom);
+        using var button = new Forms.Button { FlatStyle = Forms.FlatStyle.System, Text = "Command", Visible = false };
+        form.Controls.Add(plain); form.Controls.Add(rich); form.Controls.Add(custom); form.Controls.Add(button);
         Forms.TextBoxBase editor = plain;
         bool customActive = false;
         // Smoke tests run on an isolated Windows desktop. Preserve an initial
@@ -145,17 +146,21 @@ internal static class InputDeliverySmoke
                     customActive = request.Mode == "custom";
                     plain.Visible = !customActive && ReferenceEquals(editor, plain); rich.Visible = !customActive && ReferenceEquals(editor, rich);
                     custom.Visible = customActive;
+                    button.Visible = request.Mode == "button";
                     editor.ReadOnly = request.Mode == "readonly";
                     editor.Text = request.Text; editor.Select(request.Start, request.Length);
                     custom.Typed.Clear(); custom.Typed.Append(request.Text);
-                    if (customActive) { custom.BringToFront(); form.Activate(); custom.Focus(); }
+                    if (button.Visible) { button.BringToFront(); form.Activate(); button.Focus(); }
+                    else if (customActive) { custom.BringToFront(); form.Activate(); custom.Focus(); }
                     else { editor.BringToFront(); form.Activate(); editor.Focus(); }
-                    if (request.Mode == "no-focus")
+                    if (request.Mode is "no-focus" or "caret-only")
                     {
                         // Remove focus only from this disposable child process.
-                        // Copy must work with no native input target at all.
+                        // Optionally leave only a visible, HWND-owned insertion caret.
                         form.ActiveControl = null;
                         _ = SetFocus(IntPtr.Zero);
+                        if (request.Mode == "caret-only" && (!CreateCaret(editor.Handle, IntPtr.Zero, 2, 14) || !ShowCaret(editor.Handle)))
+                            throw new InvalidOperationException("Cannot expose the fixture's edit caret.");
                     }
                     Respond(Current());
                 }
@@ -261,7 +266,7 @@ internal static class InputDeliverySmoke
             var initial = await Read();
             Require(initial.Code == "Ready" && initial.Process == (uint)process.Id, "The fixture identity is not the child process.");
             await TextDelivery.InitializeAsync();
-            foreach (int lockMs in new[] { 600, 1800 })
+            foreach (var (lockMs, manual) in new[] { (600, false), (1800, false), (1600, true) })
             {
                 const string previous = "上一条识别结果";
                 const string current = "本轮新的完整识别结果🧪\n第二行";
@@ -271,9 +276,9 @@ internal static class InputDeliverySmoke
                 uint before = GetClipboardSequenceNumber();
                 Require((await Query(new("HoldClipboard", Start: lockMs))).Code == "Held", "The other process must hold the clipboard.");
                 var clock = Stopwatch.StartNew();
-                var copied = await TextDelivery.CopyAsync(current, () => !process.HasExited, token);
+                var copied = await TextDelivery.CopyAsync(current, () => !process.HasExited, token, manual:manual);
                 clock.Stop();
-                bool releasedInTime = lockMs == 600;
+                bool releasedInTime = lockMs == 600 || manual;
                 Require(copied.State == (releasedInTime ? "Copied" : "CopyFailed"),
                     "Clipboard contention returned " + copied.State + " / " + copied.Diagnostic);
                 Require(releasedInTime || (copied.Diagnostic == "ClipboardWriteBusy" && clock.ElapsedMilliseconds < 1700),
@@ -318,6 +323,30 @@ internal static class InputDeliverySmoke
                 if (mode == "no-focus")
                     Require(readback.Focus == 0 && Win32.GetForegroundWindow() == new IntPtr(prepared.Window) && Win32.Current() == null,
                         "Copy must not activate or focus an input control.");
+            }
+            {
+                var prepared = await Query(new("Prepare", "button", "保持原文"));
+                var current = Win32.Current();
+                Require(prepared.Code == "Ready" && current != null && current.Focus == new IntPtr(prepared.Focus)
+                    && Win32.IsNativeCommand(Win32.ClassName(current.Focus)), "The fixture could not focus its native button.");
+                var target = await TextDelivery.CaptureAsync(current!, () => !process.HasExited, token);
+                Require(target.Target == null && target.Code == "CommandControl",
+                    "A native command button was accepted as a text target.");
+            }
+            {
+                var prepared = await Query(new("Prepare", "caret-only", "原文", Start: 2));
+                var caret = Win32.Current();
+                Require(prepared.Code == "Ready" && prepared.Focus == 0 && caret is { CaretOnly: true }
+                    && caret.Window == new IntPtr(prepared.Window) && caret.Process == prepared.Process,
+                    "A visible edit caret in the active window could not be recovered without keyboard focus.");
+                var target = new InputTarget(caret!, "", "");
+                var blocked = await TextDelivery.SendAsync(target, sentence, () => !process.HasExited, token);
+                Require(blocked.State == "Blocked" && blocked.Diagnostic == "NoKeyboardFocus", "An edit caret alone permitted Ctrl+V.");
+                var typed = await TextDelivery.TypeAsync(target, sentence, () => !process.HasExited, token);
+                var read = await Query(new("Read", Text: ClipboardSeed));
+                Require(typed.State == "Sent" && typed.Diagnostic == "EditReplaceSelection" && read.Text == "原文" + sentence
+                    && read.Focus == 0 && NoInput(read) && read.ClipboardText == ClipboardSeed,
+                    "Caret-only insertion must use the same edit HWND without activating it or sending keyboard input.");
             }
             foreach (string mode in new[] { "plain", "rich" })
             foreach (var sample in new[]
@@ -501,6 +530,13 @@ internal static class InputDeliverySmoke
             var changed = await Query(new("Prepare", "rich", movedOriginal, Start: movedOriginal.Length));
             Require(changed.Code == "Ready" && changed.Process == (uint)process.Id && changed.Window == initial.Window
                 && changed.Focus != beforeFocusChange.Focus && Win32.Current() != originalNative, "The fixture did not move focus to its other control.");
+            var recaptured = await TextDelivery.CaptureAsync(originalNative, () => !process.HasExited, token);
+            Require(recaptured.Target?.Native.Focus == new IntPtr(changed.Focus),
+                "Key-down captured a stale child handle after the editor moved focus within the anchored window.");
+            var foreign = await TextDelivery.CaptureAsync(originalNative with { Window = new IntPtr(beforeFocusChange.Focus) },
+                () => !process.HasExited, token);
+            Require(foreign.Target == null, "Capture followed focus outside its original top-level window.");
+            await TextDelivery.ReleaseAsync(recaptured.Target!);
             // Within the original window, delivery follows the control that has focus
             // now, as an IME commits at the current caret.
             var followed = await TextDelivery.SendAsync(new InputTarget(originalNative, "", ""), twoSentences, () => !process.HasExited, token);
@@ -536,6 +572,8 @@ internal static class InputDeliverySmoke
     [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint process);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern short GetKeyState(int key);
+    [DllImport("user32.dll")] private static extern bool CreateCaret(IntPtr window, IntPtr bitmap, int width, int height);
+    [DllImport("user32.dll")] private static extern bool ShowCaret(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr GetFocus();
     [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr window);
     [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
