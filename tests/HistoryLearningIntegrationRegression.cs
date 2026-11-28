@@ -45,6 +45,11 @@ internal static class HistoryLearningIntegrationRegression
             Check((await f.App.Repository.SegmentsAsync(first.Session.Id)).Single().RawText == First
                 && (await f.App.Repository.SegmentsAsync(second.Session.Id)).Single().FinalText == Second, "历史文本被模型改写");
             Check(f.App.DomainReport().Contains(Heard) && f.App.DomainReport().Contains(Candidate), "报告没有区分听写原文和推测写法");
+            string exported = TermExchange.Export(f.App.Terms);
+            var imported = TermExchange.Parse(exported, ".json", "other").Single();
+            Check(exported.Contains(Candidate) && !exported.Contains(Heard) && !exported.Contains(First)
+                && imported.Text == Candidate && imported.PredictionTopic == "" && imported.Evidence.Count == 0,
+                "词库交换文件中夹带了历史或模型推测依据");
             await f.App.LoadSessionAsync(first.Session);
             await f.App.SetSessionLearningAsync(false);
             Check(f.App.NextHotwords().Count == 0 && f.App.Terms.Count == 0, "证据撤回后推测仍残留或可继续注入");

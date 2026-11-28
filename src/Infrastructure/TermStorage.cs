@@ -14,12 +14,6 @@ public sealed partial class MemoryRepository
     }
     private static bool SameWord(TermData a, TermData b) => a.Scope == b.Scope && string.Equals(TermGenerationRules.Normalize(a.Text), TermGenerationRules.Normalize(b.Text), StringComparison.Ordinal);
 
-    private static TermData ClearPrediction(TermData term) => term with
-    {
-        PredictionHeardForm = "", PredictionConfusion = "", PredictionReason = "", PredictionRelation = "",
-        PredictionRisk = "", PredictionTopic = "", PredictionRelevance = 0, PredictionDifficulty = 0, PredictionExtended = false
-    };
-
     public async Task<TermData> SaveUserTermAsync(TermData requested)
     {
         TermData? saved = null;
@@ -48,7 +42,7 @@ public sealed partial class MemoryRepository
                     .Where(e => !renamed && hadPrediction || e.Quote.Contains(requested.Text, StringComparison.Ordinal)).ToList() ?? [],
                 Origin = renamed ? "UserCorrection" : old?.Origin == "Predicted" && requested.State == TermState.Enabled ? "Manual" : old?.Origin ?? requested.Origin
             };
-            if (moved || renamed || old == null) saved = ClearPrediction(saved);
+            if (moved || renamed || old == null) saved = saved.WithoutPrediction();
             SaveTerm(c, saved); tx.Commit();
         });
         return saved!;
@@ -66,7 +60,7 @@ public sealed partial class MemoryRepository
                 var words = existing.Select(t => TermGenerationRules.Normalize(t.Text)).ToHashSet(StringComparer.Ordinal);
                 foreach (var value in group)
                 {
-                    var term = value with { Text = TermGenerationRules.Normalize(value.Text), Evidence = [] }; term.Validate();
+                    var term = value.WithoutPrediction() with { Text = TermGenerationRules.Normalize(value.Text), Evidence = [] }; term.Validate();
                     if (!Enum.IsDefined(term.State)) throw new ArgumentException("词条状态无效。");
                     if (!words.Add(term.Text)) continue;
                     if (words.Count > 5000) throw new ArgumentException("导入后词库超过范围上限，未写入任何词条。");

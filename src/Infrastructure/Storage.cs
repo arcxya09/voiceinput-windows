@@ -303,7 +303,7 @@ PRAGMA user_version=3;
             // model's explanation and heard form when its evidence is withdrawn.
             var changed = term with { Evidence = keep, Revision = term.Revision + 1 };
             if (inferred || term.Origin == "Predicted" && keep.Count == 0)
-                changed = ClearPrediction(changed);
+                changed = changed.WithoutPrediction();
             using var update = Command(c, "UPDATE terms SET payload=$b,revision=$v WHERE id=$id", ("$b", Pack(changed)), ("$v", changed.Revision), ("$id", changed.Id));
             update.ExecuteNonQuery();
         }

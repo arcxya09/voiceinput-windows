@@ -196,6 +196,12 @@ public record TermData
     [JsonIgnore] public string Key => Scope + "\n" + Text.Trim().Normalize(NormalizationForm.FormC);
     [JsonIgnore] public string StateLabel => State switch { TermState.Candidate => "待确认", TermState.Enabled => "已启用", _ => "已禁用" };
     [JsonIgnore] public string ScopeLabel => Scope == "*" ? "全局" : "本项目";
+    public TermData WithoutPrediction() => this with
+    {
+        PredictionHeardForm = "", PredictionConfusion = "", PredictionReason = "", PredictionRelation = "",
+        PredictionRisk = "", PredictionTopic = "", PredictionRelevance = 0, PredictionDifficulty = 0, PredictionExtended = false
+    };
+
     public void Validate()
     {
         if (JsonCodec.Count(Text.Trim()) is < 1 or > 64 || Text.Any(char.IsControl) || !Text.Any(char.IsLetterOrDigit)) throw new ArgumentException("词条应为 1—64 个字符，不能只含标点或控制字符。");
