@@ -56,7 +56,13 @@ public partial class MainWindow : Window
             ptt=new(controller){CanStart=CanStartVoiceTurn};
             ConnectPreviewEvents(ptt);
             await ptt.InitializeAsync();
-            devices=new DeviceWatcher((id,isDefault)=>{if(ptt.Busy&&((isDefault&&controller.Settings.DeviceId=="")||(!isDefault&&controller.ActiveDeviceId==id))){ptt.Cancel("麦克风设备已变化，本轮停止，确认文字可复制。");controller.RequestStopCapture();}},controller.Log);ready=true;
+            devices=new DeviceWatcher((id,role)=>
+            {
+                if (!ptt.Busy || !controller.RecordingDeviceChanged(id,role)) return;
+                ptt.Cancel("麦克风设备已变化，本轮停止，确认文字可复制。");
+                controller.RequestStopCapture();
+            },controller.Log);
+            ready=true;
             controller.Log.Write("Application","ReadyCompleted");
             CompleteStartupPresentation();
             pending=await controller.SnapshotAsync();
@@ -264,7 +270,7 @@ public partial class MainWindow : Window
         // Keep the saved selection visible. Both the local test and real capture
         // now resolve this same ID, including the explicit default fallback.
         if(selected.Length>0&&!list.Any(x=>x.Id==selected))
-            list.Add(new(selected,"已保存的麦克风不可用（临时使用 Windows 默认通信麦克风）"));
+            list.Add(new(selected,"已保存的麦克风不可用（保留此选择）"));
         DeviceBox.ItemsSource=list;DeviceBox.SelectedValue=selected;
     }
     private async void Devices_Click(object sender,RoutedEventArgs e)=>await Safe(DevicesRefresh);

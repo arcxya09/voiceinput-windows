@@ -28,7 +28,14 @@ public sealed class AudioCapture : IAudioCapture
     private readonly object captureSync=new();
     private readonly PcmDecoder decoder;
     private readonly int maxQueuedBytes;
-    public string FormatDescription=>decoder.Format.ToString()+(UsedDefaultFallback?"；已选麦克风不可用，使用 Windows 默认通信麦克风":"");
+    internal AudioEndpointSource EndpointSource { get; }
+    public string FormatDescription => decoder.Format.ToString() + (EndpointSource switch
+    {
+        AudioEndpointSource.Communications when UsedDefaultFallback => "；已选麦克风不可用，使用 Windows 默认通信麦克风",
+        AudioEndpointSource.Console or AudioEndpointSource.Multimedia => "；使用 Windows 默认录音设备",
+        AudioEndpointSource.OnlyActive => "；使用唯一启用的录音设备",
+        _ => ""
+    });
     public string Diagnostic { get; private set; }="";
     public string? FailureMessage { get; private set; }
     public string? QualityWarning => capture.ReportedGapFrames > 0
@@ -46,9 +53,12 @@ public sealed class AudioCapture : IAudioCapture
         AudioLog.Write(log,"EnumeratorCreating",turnId);
         using var enumerator = new MMDeviceEnumerator();
         AudioLog.Write(log,"EnumeratorCreated",turnId);
-        var opened=AudioEndpointSelection.Open(deviceId,
-            id=>OpenEndpoint(enumerator,id),()=>OpenEndpoint(enumerator,""),out bool fallback);
-        device=opened.Device;capture=opened.Capture;UsedDefaultFallback=fallback;
+        var opened = AudioEndpointSelection.Open(deviceId, id => OpenEndpoint(enumerator, id),
+            role => GetDefaultId(enumerator, role), () => GetActiveIds(enumerator), out var source);
+        device = opened.Device;
+        capture = opened.Capture;
+        EndpointSource = source;
+        UsedDefaultFallback = !string.IsNullOrEmpty(deviceId) && source != AudioEndpointSource.Selected;
         try
         {
             EndpointId=device.ID;
@@ -64,19 +74,49 @@ public sealed class AudioCapture : IAudioCapture
             maxQueuedBytes=checked(format.SampleRate*format.BlockAlign*2);
             AudioLog.Write(log,"FormatValidated",turnId,null,("sampleRate",format.SampleRate),("channels",format.Channels),
                 ("bits",format.BitsPerSample),("blockAlign",format.BlockAlign),("encoding",encoding),
-                ("endpoint",AudioLog.DeviceKey(EndpointId)),("defaultFallback",fallback));
+                ("endpoint",AudioLog.DeviceKey(EndpointId)),("defaultFallback",UsedDefaultFallback),("selection",EndpointSource));
         }
         catch(Exception e){AudioLog.Write(log,"FormatValidationFailed",turnId,e);if(capture!=null)capture.DisposeAsync().AsTask().GetAwaiter().GetResult();device.Dispose();throw;}
     }
+    private string GetDefaultId(MMDeviceEnumerator enumerator, AudioEndpointSource source)
+    {
+        var role = source switch
+        {
+            AudioEndpointSource.Communications => Role.Communications,
+            AudioEndpointSource.Console => Role.Console,
+            AudioEndpointSource.Multimedia => Role.Multimedia,
+            _ => throw new ArgumentOutOfRangeException(nameof(source))
+        };
+        try
+        {
+            using var endpoint = enumerator.GetDefaultAudioEndpoint(DataFlow.Capture, role);
+            return endpoint.ID;
+        }
+        catch (Exception error)
+        {
+            AudioLog.Write(log, "DefaultEndpointLookupFailed", turnId, error, ("role", role));
+            throw;
+        }
+    }
+
+    private static IReadOnlyList<string> GetActiveIds(MMDeviceEnumerator enumerator)
+    {
+        var ids = new List<string>(2);
+        foreach (var endpoint in enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active).Take(2))
+        {
+            using (endpoint) ids.Add(endpoint.ID);
+        }
+        return ids;
+    }
+
     private (MMDevice Device,NativeWasapiCapture Capture) OpenEndpoint(MMDeviceEnumerator enumerator,string id)
     {
         string stage="FindEndpoint";
         MMDevice? endpoint=null;
-        AudioLog.Write(log,"EndpointOpening",turnId,null,("selection",string.IsNullOrEmpty(id)?"CommunicationsDefault":"Explicit"),("endpoint",AudioLog.DeviceKey(id)));
+        AudioLog.Write(log,"EndpointOpening",turnId,null,("endpoint",AudioLog.DeviceKey(id)));
         try
         {
-            endpoint=string.IsNullOrEmpty(id)
-                ?enumerator.GetDefaultAudioEndpoint(DataFlow.Capture,Role.Communications):enumerator.GetDevice(id);
+            endpoint=enumerator.GetDevice(id);
             stage="ReadEndpointState";
             var state=endpoint.State;
             AudioLog.Write(log,"EndpointFound",turnId,null,("endpoint",AudioLog.DeviceKey(endpoint.ID)),("state",state));
@@ -97,7 +137,7 @@ public sealed class AudioCapture : IAudioCapture
         AudioLog.Write(log,"InventoryStarted");
         try
         {
-        using var e=new MMDeviceEnumerator(); var result=new List<AudioDevice>{new("","跟随 Windows 默认通信麦克风")};
+        using var e=new MMDeviceEnumerator(); var result=new List<AudioDevice>{new("","跟随 Windows 默认麦克风（优先通信设备）")};
         if(log!=null)
         {
             foreach(var role in new[]{Role.Communications,Role.Multimedia,Role.Console})

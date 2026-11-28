@@ -77,6 +77,8 @@ public sealed partial class AppController
         if (error is OperationCanceledException or TimeoutException)
             return "麦克风操作超时或已取消。请重试；若持续失败，可在设置中查看诊断信息。";
         var chain = ExceptionChain(error).ToArray();
+        if (chain.OfType<AudioEndpointChoiceRequiredException>().FirstOrDefault() is { } choice)
+            return choice.Message;
         var cause = chain.FirstOrDefault(e => MicrophoneAdvice(e) != null) ?? chain.Last();
         string advice = MicrophoneAdvice(cause) ?? $"{StageLabel(stage)}失败。请在设置中查看诊断信息，并提供失败阶段和 HRESULT。";
         return $"{advice}（HRESULT：0x{cause.HResult:X8}）";

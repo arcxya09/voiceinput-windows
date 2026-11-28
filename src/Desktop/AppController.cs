@@ -92,6 +92,13 @@ public sealed partial class AppController : IAsyncDisposable
     public List<Project> Projects { get; private set; } = [];
     public IReadOnlyList<TermData> Terms => terms.ToArray();
     public string? ActiveDeviceId=>audio?.EndpointId;
+    internal bool RecordingDeviceChanged(string? id, AudioEndpointSource? defaultRole)
+    {
+        var current = Volatile.Read(ref audio);
+        var source = current is AudioCapture native ? native.EndpointSource
+            : string.IsNullOrEmpty(Settings.DeviceId) ? AudioEndpointSource.Communications : AudioEndpointSource.Selected;
+        return AudioEndpointSelection.AffectsRecording(current?.EndpointId, source, id, defaultRole);
+    }
     public event Action<TranscriptSnapshot>? Updated;
     public event Action? TermsUpdated;
     public event Action? CorrectionsUpdated;
