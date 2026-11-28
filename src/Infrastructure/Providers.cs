@@ -65,7 +65,7 @@ public static class BailianProtocol
 
 public sealed class BailianClient : IAsyncDisposable
 {
-    private record Message(byte[] Bytes, WebSocketMessageType Type);
+    private record Message(byte[] Bytes, WebSocketMessageType Type, bool FinishesTask = false);
     private readonly WebSocket socket;
     private readonly Func<Uri,string,CancellationToken,Task> connect;
     private ProviderException? failure;
@@ -73,6 +73,7 @@ public sealed class BailianClient : IAsyncDisposable
     private readonly CancellationTokenSource lifetime = new();
     private readonly TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly TaskCompletionSource finished = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private TaskCompletionSource? finishWrite;
     private Task? sendTask, receiveTask;
     private readonly Func<AsrEvent, Task> receive;
     private volatile bool ending;
@@ -199,7 +200,7 @@ public sealed class BailianClient : IAsyncDisposable
     public async Task FinishAsync(CancellationToken token)
     {
         if(Volatile.Read(ref failure) is {} root)throw root;
-        if (!ending) { ending = true; await outgoing.Writer.WriteAsync(new(BailianProtocol.Finish(TaskId), WebSocketMessageType.Text), token).ConfigureAwait(false); }
+        if (!ending) { ending = true; await outgoing.Writer.WriteAsync(new(BailianProtocol.Finish(TaskId), WebSocketMessageType.Text, FinishesTask: true), token).ConfigureAwait(false); }
         await finished.Task.WaitAsync(token).ConfigureAwait(false);
         outgoing.Writer.TryComplete();
         if (sendTask != null) await sendTask.WaitAsync(token).ConfigureAwait(false);
@@ -217,7 +218,14 @@ public sealed class BailianClient : IAsyncDisposable
             if(Volatile.Read(ref bufferedPcm)<=160000)Volatile.Write(ref liveBudget,1);
             await foreach(var message in outgoing.Reader.ReadAllAsync(lifetime.Token))
             {
-                try{await socket.SendAsync(message.Bytes.AsMemory(),message.Type,true,lifetime.Token).ConfigureAwait(false);}
+                try
+                {
+                    // All earlier PCM writes have completed when the single sender reaches finish-task.
+                    if (message.FinishesTask)
+                        Volatile.Write(ref finishWrite, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+                    await socket.SendAsync(message.Bytes.AsMemory(),message.Type,true,lifetime.Token).ConfigureAwait(false);
+                    if (message.FinishesTask) finishWrite!.SetResult();
+                }
                 finally{if(message.Type==WebSocketMessageType.Binary&&Interlocked.Add(ref bufferedPcm,-message.Bytes.Length)<=160000)Volatile.Write(ref liveBudget,1);}
             }
         }
@@ -243,6 +251,13 @@ public sealed class BailianClient : IAsyncDisposable
                 if (e.TaskId != TaskId) continue;
                 if (e.Event == "task-started") started.TrySetResult();
                 if (e.Event == "task-failed") throw new ProviderException(e.Error);
+                if (e.Event == "task-finished")
+                {
+                    var sent = Volatile.Read(ref finishWrite);
+                    if (sent == null) throw new ProviderException("识别服务在音频上传结束前提前结束了任务，已保留确认文字。");
+                    // A fast peer may reply while the final SendAsync is still returning.
+                    await sent.Task.WaitAsync(lifetime.Token).ConfigureAwait(false);
+                }
                 await receive(e).ConfigureAwait(false);
                 if (e.Event == "task-finished") { finished.TrySetResult(); return; }
             }

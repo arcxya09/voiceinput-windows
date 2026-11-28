@@ -37,7 +37,7 @@ public static class ClipboardPaste
             // Preparation validates the original target and selection, then
             // writes the complete text once. Its sequence identifies that write.
             uint? sequence = await prepare(text, token);
-            if (!sequence.HasValue || token.IsCancellationRequested || !safe() ||
+            if (sequence is null or 0 || token.IsCancellationRequested || !safe() ||
                 !clipboardCurrent(sequence.Value) || token.IsCancellationRequested)
                 return new("Blocked");
 

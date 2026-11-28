@@ -10,16 +10,17 @@ internal static class NativeClipboard
 {
     private const uint UnicodeText = 13;
     private const int AccessBudgetMs = 1000;
+    private const int ManualAccessBudgetMs = 3000;
 
     internal static uint? Prepare(string text, NativeTarget target, uint expectedSequence, out string diagnostic)
-        => WriteAndVerify(text, target, expectedSequence, out diagnostic);
+        => WriteAndVerify(text, target, expectedSequence, AccessBudgetMs, out diagnostic);
 
     // Copying the finished result is independent of the current input target,
     // keyboard modifiers and accessibility support. Only a later paste needs them.
-    internal static uint? Copy(string text, uint expectedSequence, out string diagnostic)
-        => WriteAndVerify(text, null, expectedSequence, out diagnostic);
+    internal static uint? Copy(string text, uint expectedSequence, out string diagnostic, bool manual = false)
+        => WriteAndVerify(text, null, expectedSequence, manual ? ManualAccessBudgetMs : AccessBudgetMs, out diagnostic);
 
-    private static uint? WriteAndVerify(string text, NativeTarget? target, uint expectedSequence, out string diagnostic)
+    private static uint? WriteAndVerify(string text, NativeTarget? target, uint expectedSequence, int writeBudgetMs, out string diagnostic)
     {
         diagnostic = "ClipboardTextUnsupported";
         if (!ClipboardPaste.IsSupportedText(text) || text.Length == 0) return null;
@@ -28,13 +29,15 @@ internal static class NativeClipboard
         string windowsText = text.Replace("\r\n", "\n", StringComparison.Ordinal)
             .Replace('\r', '\n').Replace("\n", "\r\n", StringComparison.Ordinal);
         byte[] bytes = Encoding.Unicode.GetBytes(windowsText + '\0');
-        long deadline = Environment.TickCount64 + AccessBudgetMs;
-        if (!Write(bytes, target, expectedSequence, deadline, out diagnostic)) return null;
+        if (!Write(bytes, target, expectedSequence, Environment.TickCount64 + writeBudgetMs, out diagnostic)) return null;
 
         // Closing the write and destroying its temporary owner can finalize
         // native clipboard bookkeeping. Reopen read-only and verify our exact
         // payload before taking the final sequence; never blindly adopt a newer
         // sequence that might belong to somebody else's copy.
+        // Even when another app held the clipboard for most of the write budget,
+        // give the readback its own bounded opportunity to confirm the new text.
+        long deadline = Environment.TickCount64 + AccessBudgetMs;
         diagnostic = "ClipboardReadBusy";
         for (int attempt = 0; attempt == 0 || Environment.TickCount64 < deadline; attempt++)
         {
@@ -58,8 +61,10 @@ internal static class NativeClipboard
                 }
                 finally { GlobalUnlock(data); }
                 if (!matches) return null;
+                uint sequence = Win32.GetClipboardSequenceNumber();
+                if (sequence == 0) { diagnostic = "ClipboardSequenceUnavailable"; return null; }
                 diagnostic = "ClipboardPrepared";
-                return Win32.GetClipboardSequenceNumber();
+                return sequence;
             }
             finally { CloseClipboard(); }
         }
@@ -84,7 +89,7 @@ internal static class NativeClipboard
             diagnostic = "ClipboardOwnerUnavailable";
             if (owner == IntPtr.Zero) return false;
             // Clipboard managers may hold the clipboard longer than 100 ms.
-            // Share a bounded access budget with readback, retry only opening,
+            // Retry only opening within the access budget,
             // and never repeat a committed write or a paste gesture.
             // Do not overwrite a newer copy or continue when focus/key state
             // changes during these waits.

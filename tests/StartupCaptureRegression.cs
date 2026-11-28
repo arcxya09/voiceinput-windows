@@ -300,6 +300,23 @@ static partial class StartupCaptureRegression
             await f.App.StopAsync(false).WaitAsync(Budget);
         });
 
+        await test("正常收齐尾句后设备释放出错，仍保留完整正文、关闭连接并允许下一轮录音", async () =>
+        {
+            var first = new Turn { DisposeFailure = new COMException("DEVICE_GONE", unchecked((int)0x88890004)) };
+            await using var f = await Fixture.Create(first, new Turn());
+            Check(await f.Start().WaitAsync(Budget), "第一轮未启动。");
+            var capture = await first.StartedCapture();
+            await capture.EmitFrame(.05f);
+            await f.App.StopAsync(false).WaitAsync(Budget);
+            var snapshot = await f.App.SnapshotAsync();
+            Check(snapshot.State == CaptureState.Stopped && snapshot.Session is { EndedAt: not null, Gaps.Count: 0 }
+                && TranscriptText.Render(snapshot) == first.Socket.FinalText, "释放异常掩盖了已确认的完整结果或导致会话一直等待。");
+            Check(capture.Disposed && first.Socket.State == System.Net.WebSockets.WebSocketState.Aborted,
+                "音频释放失败后遗留了识别连接。");
+            Check(await f.Start().WaitAsync(Budget), "释放异常后下一轮录音未恢复。");
+            await f.App.StopAsync(false).WaitAsync(Budget);
+        });
+
         await test("2.1.9 未知音频错误指向诊断，非音频COM拒绝访问不误报麦克风权限", async () =>
         {
             var audioFailure = new Turn { ConstructionFailure = new COMException("SECRET_AUDIO", unchecked((int)0x80004005)) };
@@ -317,6 +334,10 @@ static partial class StartupCaptureRegression
                 && !f.App.Diagnostic.Contains("SECRET_"), "目标错误诊断阶段、错误码或脱敏错误。");
             Check(targetFailure.Socket.Actions.IsEmpty && targetFailure.Socket.Pcm.IsEmpty
                 && (await targetFailure.Capture.Task.WaitAsync(Budget)).Disposed, "非音频校验失败后仍上传或未释放设备。");
+            await f.App.StopAsync(false).WaitAsync(Budget);
+            var stopped = await f.App.SnapshotAsync();
+            Check(stopped.State == CaptureState.Faulted && stopped.Status == snapshot.Status,
+                "启动资源释放后收到第二次停止请求，覆盖了原来的故障状态。");
             Check(await f.Start().WaitAsync(Budget), "连续启动错误后无法重试。");
             await f.App.StopAsync(false).WaitAsync(Budget);
         });
@@ -366,8 +387,8 @@ static partial class StartupCaptureRegression
 
     public static async Task RunInputCompatibility(Func<string,Func<Task>,Task> test)
     {
-        foreach(string scenario in new[]{"consumed-ctrl","no-focus","missing-focus","unavailable-provider","not-editable","read-only","disabled","focus-blip","focus-lost","window-changed","escape",
-            "dictation-only","clipboard-busy","paste-blocked","clipboard-changed","empty","incomplete","no-focus-polish","escape-polish","escape-copy","escape-paste","short-press","audio-gap","audio-fault","startup-audio-fault","activity-key","activity-mouse","activity-wheel","activity-startup","activity-queued","activity-polish","activity-copy","activity-paste","direct-typed","direct-partial","direct-disabled"})
+        foreach(string scenario in new[]{"consumed-ctrl","no-focus","missing-focus","restricted-window","initial-child-changed","unavailable-provider","not-editable","read-only","disabled","focus-blip","focus-lost","window-changed","escape",
+            "dictation-only","clipboard-busy","paste-blocked","clipboard-changed","empty","incomplete","no-focus-polish","escape-polish","escape-copy","escape-paste","short-press","audio-gap","audio-fault","startup-audio-fault","activity-key","activity-mouse","activity-wheel","activity-startup","activity-queued","activity-polish","activity-copy","activity-paste","direct-typed","direct-partial","direct-partial-new-copy","direct-disabled"})
         await test("2.1.8 生产按住说话："+scenario,async()=>
         {
             TextDelivery.Reset();
@@ -378,9 +399,11 @@ static partial class StartupCaptureRegression
             if(scenario=="unavailable-provider")TextDelivery.CaptureCode="Unavailable";
             if(scenario=="not-editable")TextDelivery.CaptureCode="NotEditable";
             if(scenario=="read-only")TextDelivery.CaptureCode="ReadOnly";
+            if(scenario=="restricted-window")TextDelivery.CaptureCode="Restricted";
             if(scenario=="disabled")TextDelivery.CaptureCode="Disabled";
             if(scenario is "direct-typed" or "direct-disabled")TextDelivery.DirectMode="Sent";
-            if(scenario=="direct-partial")TextDelivery.DirectMode="Partial";
+            if(scenario is "direct-partial" or "direct-partial-new-copy")TextDelivery.DirectMode="Partial";
+            TextDelivery.ReplaceClipboardDuringDirect=scenario=="direct-partial-new-copy";
             TextDelivery.ClipboardBusy=scenario=="clipboard-busy";
             TextDelivery.BlockPaste=scenario=="paste-blocked";
             TextDelivery.ClipboardChangesBeforePaste=scenario=="clipboard-changed";
@@ -409,13 +432,15 @@ static partial class StartupCaptureRegression
             await ptt.InitializeAsync();
             var downEntered=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var downRelease=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            if(scenario=="activity-queued")ptt.CanStart=()=>
+            if(scenario is "activity-queued" or "initial-child-changed")ptt.CanStart=()=>
             {downEntered.TrySetResult();downRelease.Task.WaitAsync(Budget).GetAwaiter().GetResult();return true;};
             long downAt=Environment.TickCount64;PhysicalHook.Latest!.Emit("down",downAt);
-            if(scenario=="activity-queued")
+            if(scenario is "activity-queued" or "initial-child-changed")
             {
                 await downEntered.Task.WaitAsync(Budget);
-                PhysicalHook.Latest.Emit("activity");downRelease.TrySetResult();
+                if(scenario=="initial-child-changed")Win32.Target=Win32.Target! with { Focus=new IntPtr(19) };
+                else PhysicalHook.Latest.Emit("activity");
+                downRelease.TrySetResult();
             }
             if(scenario=="activity-startup")
             {
@@ -469,7 +494,7 @@ static partial class StartupCaptureRegression
             Check(!completed.Task.IsCompleted&&ptt.Busy&&!capture.StopRequested,"未收到真实松键或取消就中断录音。");
             Check(TextDelivery.CopyAttempts==0&&TextDelivery.Sends==0,"仍在录音时提前复制或上屏。");
             // Clicks and scrolling do not type, so they no longer stop automatic input.
-            bool manual=scenario.StartsWith("activity-")&&scenario is not ("activity-mouse" or "activity-wheel")||scenario is "audio-gap" or "no-focus" or "missing-focus" or "read-only" or "disabled" or "window-changed" or "dictation-only" or "no-focus-polish" or "escape-polish";
+            bool manual=scenario.StartsWith("activity-")&&scenario is not ("activity-mouse" or "activity-wheel")||scenario is "audio-gap" or "no-focus" or "missing-focus" or "restricted-window" or "read-only" or "disabled" or "window-changed" or "dictation-only" or "no-focus-polish" or "escape-polish";
             if(manual&&!dictationOnly&&scenario is not ("audio-gap" or "activity-polish" or "activity-copy" or "activity-paste"))
             {
                 var snapshot=await fixture.App.SnapshotAsync();
@@ -515,8 +540,10 @@ static partial class StartupCaptureRegression
             string expectedText=scenario=="empty"?"":scenario is "no-focus-polish" or "activity-polish"?"这个方案我们先试一下。":turn.Socket.FinalText;
             if((!cancelledResult||cancelDuringDelivery)&&scenario!="incomplete")expectedText=SmartPunctuation.Format(expectedText);
             Check(result.Text==expectedText,"收尾正文丢失或未采用完整润色："+result.Text);
-            bool direct=scenario is "direct-typed" or "direct-partial";
-            string expectedState=scenario=="direct-typed"?"Sent":scenario=="direct-partial"?"Partial":cancelledResult?"Cancelled":scenario=="empty"?"Empty":scenario is "incomplete" or "clipboard-changed"?"Blocked":scenario=="clipboard-busy"?"CopyFailed":manual||scenario=="paste-blocked"?"Copied":"PasteSent";
+            bool direct=scenario is "direct-typed" or "direct-partial" or "direct-partial-new-copy";
+            if (scenario is "direct-partial-new-copy" or "clipboard-changed")
+                Check(result.Status.Contains("复制最近结果") && !result.Status.Contains("已复制"), "剪贴板已被替换后，应提示重新复制本轮文字。");
+            string expectedState=scenario=="direct-typed"?"Sent":scenario is "direct-partial" or "direct-partial-new-copy"?"Partial":cancelledResult?"Cancelled":scenario=="empty"?"Empty":scenario is "incomplete" or "clipboard-changed"?"Blocked":scenario=="clipboard-busy"?"CopyFailed":manual||scenario=="paste-blocked"?"Copied":"PasteSent";
             if(scenario=="audio-gap")Check(result.Status.Contains("音频位置缺口"),"缺口核对提示丢失。");
             Check(result.DeliveryState==expectedState,"终态错误："+result.DeliveryState+" / "+result.Status);
             bool shouldCopy=cancelDuringDelivery||!cancelledResult&&scenario is not ("empty" or "incomplete");
@@ -525,7 +552,7 @@ static partial class StartupCaptureRegression
             Check(scenario!="direct-disabled"||TextDelivery.TypeAttempts==0,"关闭直接输入后仍尝试直接输入。");
             Check(!manual||scenario is "activity-copy" or "activity-paste"||TextDelivery.TypeAttempts==0,"降级后仍尝试直接输入。");
             Check(TextDelivery.CopyAttempts==(shouldCopy?1:0),"重复复制，或取消/空白/不完整结果仍改写剪贴板。");
-            bool copied=shouldCopy&&scenario is not ("clipboard-busy" or "escape-copy");
+            bool copied=shouldCopy&&scenario is not ("clipboard-busy" or "escape-copy" or "direct-partial-new-copy");
             Check(TextDelivery.Copies==(copied?1:0)&&TextDelivery.CopiedText==(copied?expectedText:""),"剪贴板成功状态或完整正文不符。");
             bool shouldPaste=copied&&!cancelledResult&&!manual&&!direct&&scenario is not ("paste-blocked" or "clipboard-changed");
             Check(TextDelivery.Sends==(shouldPaste?1:0)&&TextDelivery.SentText==(shouldPaste?expectedText:""),"兼容降级后误投递、重复投递或正文不一致。");

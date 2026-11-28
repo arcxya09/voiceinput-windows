@@ -236,7 +236,7 @@ public sealed partial class AppController : IAsyncDisposable
     }
     public async Task ChangeProjectAsync(string id)
     {
-        await StopAsync(false);await OnActor(()=>{engine?.FinishAll();engine=null;Settings=Settings with{ProjectId=id};knowledgeEpoch++;state=CaptureState.Idle;Status("已切换项目。");});
+        await StopAsync(false);await OnActor(()=>{engine?.FinishAll();engine=null;Settings=Settings with{ProjectId=id};knowledgeEpoch++;CancelToken(extraction);state=CaptureState.Idle;Status("已切换项目。");});
         try{await Task.Run(()=>settingsStore.Save(Settings,Keys));}
         catch(Exception e){LogEvent("SettingsSaveFailed",e);throw;}
         await ReloadTerms();
@@ -497,21 +497,27 @@ public sealed partial class AppController : IAsyncDisposable
             {summaryAttempt.SamplesSent=samples;summaryAttempt.MetadataAnomalies=audio.MetadataAnomalies;summaryAttempt.ReportedGapFrames=audio.ReportedGapFrames;}
             string? task=asr?.TaskId;
             if(!gate){await OnActor(()=>{state=CaptureState.Faulted;Status("收尾超时，自动输入已取消。");});}
-            else
+            else if(task!=null)
             {
-            if(audio!=null){await audio.DisposeAsync();audio=null;}
-            if(asr!=null){await asr.DisposeAsync();asr=null;}
+            // A driver can fail while releasing an already drained device. Complete the turn
+            // and release the independent recognition connection even in that case.
+            var stoppedAudio=audio;audio=null;
+            var stoppedClient=asr;asr=null;
+            if(stoppedAudio!=null)
+                try{await stoppedAudio.DisposeAsync();}catch(Exception e){LogEvent("StopCleanupFailed",e,fields:[("Operation","DisposeMicrophone")]);}
+            if(stoppedClient!=null)
+                try{await stoppedClient.DisposeAsync();}catch(Exception e){LogEvent("StopCleanupFailed",e,fields:[("Operation","DisposeRecognition")]);}
             await OnActor(()=>
             {
-                if(task!=null)engine?.SealTask(task,gap);
-                if(task!=null&&engine!=null){engine.UpdateSession(engine.Session with{EndedAt=DateTimeOffset.UtcNow,Revision=engine.Session.Revision+1});if(CanSaveMemory)_=SaveSessionSafe(engine.Session);}
+                engine?.SealTask(task,gap);
+                if(engine!=null){engine.UpdateSession(engine.Session with{EndedAt=DateTimeOffset.UtcNow,Revision=engine.Session.Revision+1});if(CanSaveMemory)_=SaveSessionSafe(engine.Session);}
                 state=requestedPause?CaptureState.Paused:CaptureState.Stopped;
                 Status(captureFailure??(gap.Length>0?gap:engine?.Pending>0?"录音已结束，正在完成剩余润色…":requestedPause?"已停止采集，确认文字已保留。":"本次录音已完成。"));
             });
             }
-            if(billedSeconds>0){_=RecordUsage(new("asr",0,0,false,DateTimeOffset.UtcNow,billedSeconds));billedSeconds=0;}
+            if(gate&&task!=null&&billedSeconds>0){_=RecordUsage(new("asr",0,0,false,DateTimeOffset.UtcNow,billedSeconds));billedSeconds=0;}
             completed=gate;
-            if(captureAttempt is {} reviewedAttempt)
+            if(task!=null&&captureAttempt is {} reviewedAttempt)
             {
                 reviewedAttempt.ReviewAudioComplete=gate&&!emergency&&gap.Length==0&&captureFailure==null&&captureWarning==null;
                 if(!reviewedAttempt.ReviewAudioComplete)reviewedAttempt.ReviewAudio?.Dispose();
@@ -532,9 +538,18 @@ public sealed partial class AppController : IAsyncDisposable
         using var clock=new PeriodicTimer(TimeSpan.FromMilliseconds(250));
         try{while(await clock.WaitForNextTickAsync(lifetime.Token))await OnActor(()=>
         {
-            if(engine==null)return;int before=engine.Pending;bool gap=engine.Tick().Length>0;
-            bool finalWait=RecognitionTimeout.Stalled(Environment.TickCount64,lastResponse,lastProgress,Interlocked.Read(ref lastVoice),voiceSeen,engine.Segments.Any(s=>s.AsrState==AsrState.Partial),Settings.SilenceMs);
-            if(state==CaptureState.Recording&&(gap||finalWait||Environment.TickCount64-lastResponse>20000)){LogEvent("RecognitionTimeout",fields:[("Reason",gap?"SequenceGap":finalWait?"FinalResultStalled":"ResponseTimeout")]);InputInterrupted?.Invoke("识别等待超时，自动输入已取消，确认文字可复制。");Status("识别响应等待超时，正在保留已有结果并暂停。");_=StopAsync(true);}
+            if(engine==null)return;
+            int before=engine.Pending;
+            if(state!=CaptureState.Recording&&before==0)return;
+            bool gap=engine.Tick().Length>0;
+            long now=Environment.TickCount64;
+            if(state==CaptureState.Recording && (gap || RecognitionTimeout.Stalled(now,lastResponse,lastProgress,
+                Interlocked.Read(ref lastVoice),voiceSeen,engine.Segments.Any(s=>s.AsrState==AsrState.Partial),Settings.SilenceMs)))
+            {
+                LogEvent("RecognitionTimeout",fields:[("Reason",gap?"SequenceGap":now-lastResponse>20000?"ResponseTimeout":"FinalResultStalled")]);
+                InputInterrupted?.Invoke("识别等待超时，自动输入已取消，确认文字可复制。");
+                Status("识别响应等待超时，正在保留已有结果并暂停。");_=StopAsync(true);
+            }
             if(before!=engine.Pending)Notify();
         });}catch(OperationCanceledException){}
     }
@@ -734,7 +749,7 @@ public sealed partial class AppController : IAsyncDisposable
     {
         var snapshot=await SnapshotAsync();
         if(snapshot.Session==null)throw new InvalidOperationException("请先完成或载入一个会话。");
-        await RunExtractionAsync(snapshot.Session.Id,null,CancellationToken.None);
+        await RunExtractionAsync(snapshot.Session.Id,null,CancellationToken.None,automatic);
     }
     private static void CancelToken(CancellationTokenSource? source){try{source?.Cancel();}catch(ObjectDisposedException){}}
     public void CancelExtraction()=>CancelToken(extraction);

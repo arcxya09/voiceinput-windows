@@ -15,13 +15,18 @@ public partial class MainWindow : Window
 {
     private readonly AppController controller;
     private readonly VoiceOverlay overlay=new();
-    private readonly DispatcherTimer render=new(){Interval=TimeSpan.FromMilliseconds(75)};
+    private static readonly TimeSpan RecordingRenderInterval = TimeSpan.FromMilliseconds(75);
+    private static readonly TimeSpan VisibleRenderInterval = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan TrayRenderInterval = TimeSpan.FromSeconds(1);
+    private readonly DispatcherTimer render = new() { Interval = VisibleRenderInterval };
+    internal TimeSpan RenderInterval => render.Interval;
     private PushToTalkService? ptt;
     private Forms.NotifyIcon? tray;
     private TrayMenuWindow? trayMenu;
     private System.Drawing.Icon? trayIcon;
     private DeviceWatcher? devices;
     private TranscriptSnapshot? pending;
+    private bool? displayedManagementBusy;
     private CancellationTokenSource? search;
     private bool ready,updating,closed,shuttingDown,microphoneTesting;
     private bool savingSettings,changingProject,changingLearning,updatingLearning,testingConnection,extractingCurrent;
@@ -33,11 +38,19 @@ public partial class MainWindow : Window
     public MainWindow(AppController controller)
     {
         this.controller=controller;InitializeComponent();
+        VersionInfo.Text = $"版本 {CurrentVersion.ToString(3)} · Windows x64 · Key 和本地文本通过当前 Windows 用户加密保存。";
         controller.Updated+=snapshot=>Volatile.Write(ref pending,snapshot);
-        controller.TermsUpdated+=()=>UI(RefreshTerms);controller.Level+=v=>Volatile.Write(ref level,v);
+        controller.TermsUpdated += () => UI(() => { if (VocabularyVisible) RefreshTerms(); });
+        controller.Level += v => Volatile.Write(ref level, v);
         controller.Message+=m=>UI(()=>StatusText.Text=m);
-        controller.CorrectionsUpdated+=()=>UI(async()=>{if(!shuttingDown&&controller.MemoryAvailable)await Safe(RefreshCorrections);});
+        controller.CorrectionsUpdated += () => UI(() => { if (VocabularyVisible) _ = Safe(RefreshCorrections); });
         controller.Extracting+=v=>UI(()=>{extractingCurrent=v;ExtractButton.IsEnabled=!v;AllHistoryButton.IsEnabled=HistoryExtractAllButton.IsEnabled=!v;ExtractButton.Content=v?"正在整理…":"整理当前会话词条";});
+        AppWindow.Changed += (_, change) =>
+        {
+            if (!change.DidVisibilityChange || closed) return;
+            UpdateRenderInterval();
+            RefreshVisibleVocabulary();
+        };
         render.Tick+=(_,_)=>Render();render.Start();AppWindow.Closing+=ClosingWindow;
         ConfigureWindow();InitializeStartupSettings();
         SystemEvents.PowerModeChanged+=PowerChanged;SystemEvents.SessionSwitch+=SessionChanged;
@@ -50,9 +63,8 @@ public partial class MainWindow : Window
             controller.Log.Write("Application","ReadyStarted");
             CreateTray();
             try{await FillSettings();}catch(Exception e){controller.Log.Write("UI","LoadSettingsFailed",exception:e);StatusText.Text=AppController.SafeError(e);}
-            ProjectsRefresh();RefreshTerms();
-            if(controller.MemoryAvailable)
-                try{await RefreshCorrections();}catch(Exception e){CorrectionStatus.Text="纠错记录暂不可用："+AppController.SafeError(e);}
+            ProjectsRefresh();
+            RefreshVisibleVocabulary();
             ptt=new(controller){CanStart=CanStartVoiceTurn};
             ConnectPreviewEvents(ptt);
             await ptt.InitializeAsync();
@@ -70,14 +82,32 @@ public partial class MainWindow : Window
         }
         catch(Exception e){controller.Log.Write("Application","ReadyFailed",exception:e);ready=true;StatusText.Text=AppController.SafeError(e);if(Program.IsStartupLaunch)NotifyStartupError(AppController.SafeError(e));else await Dialogs.MessageAsync(this,"启动",AppController.SafeError(e));}
     }
+    private void UpdateRenderInterval()
+    {
+        bool turnActive = ptt?.Busy == true || (voicePreview.TurnId != null && !voicePreview.IsCompleted);
+        var interval = turnActive || microphoneTesting ? RecordingRenderInterval
+            : AppWindow.IsVisible ? VisibleRenderInterval : TrayRenderInterval;
+        if (render.Interval == interval) return;
+        bool running = render.IsEnabled;
+        if (running) render.Stop();
+        render.Interval = interval;
+        if (running) render.Start();
+    }
+
     private void Render()
     {
-        if(ManagementBusy||AppWindow.IsVisible||trayMenu?.IsOpen==true)idleUpdateSince=DateTimeOffset.UtcNow;
-        ProjectBox.IsEnabled=!ManagementBusy;
+        UpdateRenderInterval();
+        bool busy = ManagementBusy;
+        if(busy||AppWindow.IsVisible||trayMenu?.IsOpen==true)idleUpdateSince=DateTimeOffset.UtcNow;
+        if (displayedManagementBusy != busy)
+        {
+            displayedManagementBusy = busy;
+            ProjectBox.IsEnabled = !busy;
+            SaveSettingsButton.IsEnabled = TestBailianButton.IsEnabled = TestDeepSeekButton.IsEnabled = !busy;
+            RefreshSelectionActions();
+            SessionLearningBox.IsEnabled = !busy && SessionLearningBox.Tag is string;
+        }
         RefreshLogStatus();
-        SaveSettingsButton.IsEnabled=TestBailianButton.IsEnabled=TestDeepSeekButton.IsEnabled=!ManagementBusy;
-        RefreshSelectionActions();
-        SessionLearningBox.IsEnabled=!ManagementBusy&&SessionLearningBox.Tag is string;
         var s=Interlocked.Exchange(ref pending,null);if(s!=null)lastSnapshot=s;RefreshLiveState();if(s==null)return;
         string body=TranscriptText.Render(s);if(!SameDisplayedText(OutputBox.Text,body)){bool follow=IsAtTranscriptEnd(OutputBox);OutputBox.Text=body;if(follow)ScrollTranscriptToEnd(OutputBox);}
         string preview=string.Join(" ",s.Segments.Where(x=>x.AsrState==AsrState.Partial).Select(x=>x.PartialText));
@@ -131,8 +161,8 @@ public partial class MainWindow : Window
     {
         EnsureIdle();
         Interlocked.Increment(ref managementOperations);
-        try { await action(); }
-        finally { Interlocked.Decrement(ref managementOperations); }
+        try { Render(); await action(); }
+        finally { Interlocked.Decrement(ref managementOperations); if (!closed && !shuttingDown) Render(); }
     }
     private void ProjectsRefresh(){updating=true;ProjectBox.ItemsSource=controller.Projects.ToArray();ProjectBox.SelectedValue=CurrentProject;updating=false;RefreshGeneratedMatches();}
     private async void Project_Changed(object sender,SelectionChangedEventArgs e)
@@ -163,7 +193,17 @@ public partial class MainWindow : Window
     private async Task ClipboardAsync(string text)
     {
         if(text.Length==0){StatusText.Text="当前没有可复制的正文。";return;}
-        for(int i=0;;i++){try{var data=new Windows.ApplicationModel.DataTransfer.DataPackage();data.SetText(text);Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data);Windows.ApplicationModel.DataTransfer.Clipboard.Flush();StatusText.Text="纯正文已复制。";return;}catch(System.Runtime.InteropServices.COMException)when(i<2){await Task.Delay(100*(i+1));}}
+        var copy = await TextDelivery.CopyAsync(text, () => !Volatile.Read(ref shuttingDown), CancellationToken.None, manual:true);
+        controller.Log.Write("UI", "ManualCopyCompleted", fields:new Dictionary<string, object?>
+        {
+            ["State"] = copy.State, ["Diagnostic"] = copy.Diagnostic
+        });
+        StatusText.Text = copy.Message;
+        if (copy.State != "Copied" && !AppWindow.IsVisible && !shuttingDown)
+        {
+            updateBalloon = false;
+            tray?.ShowBalloonTip(4000, "VoiceInput 复制失败", copy.Message, Forms.ToolTipIcon.Warning);
+        }
     }
     private async Task CopyCurrent()=>await ClipboardAsync(TranscriptText.Render(await controller.SnapshotAsync()));
     private async void Copy_Click(object sender,RoutedEventArgs e)=>await Safe(CopyCurrent);
@@ -203,7 +243,21 @@ public partial class MainWindow : Window
     private async void HistoryDelete_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>{if(HistoryGrid.SelectedItem is not MemoryHit hit)return;if(!await Dialogs.ConfirmAsync(this,"清除记忆","清除此记录及其派生词条来源？此操作不能撤销，外部文档不受影响。","清除"))return;await controller.DeleteSessionAsync(hit.Session);HistorySearch_Click(sender,e);});
     private void RefreshTerms()
     {
-        if(TermsGrid==null||TermFilter==null)return;string query=TermQuery.Text.Trim();var items=controller.Terms.Where(t=>t.Text.Contains(query,StringComparison.OrdinalIgnoreCase)&&(TermFilter.SelectedIndex switch{1=>t.State==TermState.Enabled,2=>t.State==TermState.Candidate,3=>t.State==TermState.Disabled,_=>true})).OrderByDescending(t=>t.Pinned).ThenBy(t=>t.State).ThenBy(t=>t.Text).ToArray();
+        if (TermsGrid == null || TermFilter == null) return;
+        var settings = controller.Settings;
+        bool learningReady = settings.SaveMemory && settings.AllowLearning && settings.DomainLexiconEnabled && controller.Keys.DeepSeekKey.Length > 0;
+        DomainRefreshButton.Content = learningReady ? "更新领域词库" : "设置听写学习";
+        string query = TermQuery.Text.Trim();
+        var items = controller.Terms.Where(t => (t.Text.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || t.PredictionHeardForm.Contains(query, StringComparison.OrdinalIgnoreCase)) && (TermFilter.SelectedIndex switch
+                {
+                    1 => t.State == TermState.Enabled,
+                    2 => t.State == TermState.Candidate,
+                    3 => t.State == TermState.Disabled,
+                    4 => t.Origin == "Predicted" && t.PredictionHeardForm.Length > 0,
+                    _ => true
+                }))
+            .OrderByDescending(t => t.Pinned).ThenBy(t => t.State).ThenBy(t => t.Text).ToArray();
         var selected=TermsGrid.SelectedItems.Cast<TermData>().Select(t=>t.Id).ToHashSet();
         RefreshGeneratedMatches();TermsGrid.ItemsSource=items;
         foreach(var item in items)if(selected.Contains(item.Id))TermsGrid.SelectedItems.Add(item);
@@ -241,7 +295,6 @@ public partial class MainWindow : Window
     private async void TermConfirm_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>{foreach(var term in TermsGrid.SelectedItems.Cast<TermData>().ToArray())await controller.SaveTermAsync(term with{State=TermState.Enabled});});
     private async void TermDisable_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>{foreach(var term in TermsGrid.SelectedItems.Cast<TermData>().ToArray())await controller.SaveTermAsync(term with{State=TermState.Disabled});});
     private async void TermDelete_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>{var selected=TermsGrid.SelectedItems.Cast<TermData>().ToArray();if(selected.Length==0)return;if(!await Dialogs.ConfirmAsync(this,"词库",$"删除选中的 {selected.Length} 个词条？","删除"))return;foreach(var term in selected)await controller.DeleteTermAsync(term);});
-    private async void TermEvidence_Click(object sender,RoutedEventArgs e){if(TermsGrid.SelectedItem is TermData term)await Dialogs.TextAsync(this,"词条来源",$"来源类型：{(term.Origin=="AiGenerated"?"AI 领域生成":term.Origin=="CorrectionLearning"?"纠错学习（来源见词库的纠错学习页）":term.Origin)}\n旧写法：{term.Alias}\n"+(term.GenerationRequirement.Length>0?$"生成要求：{term.GenerationRequirement}\n":"")+(term.PredictionTopic.Length>0?$"\n预测话题：{term.PredictionTopic}\n识别风险：{term.PredictionReason}\n历史关联：{term.PredictionRelation}\n可能混淆（仅预测）：{term.PredictionConfusion}\n来源：{(term.PredictionExtended?"话题扩展词":"原文出现词")}\n相关等级 {term.PredictionRelevance}/5 · 易错等级 {term.PredictionDifficulty}/5（模型估计）\n":"")+"\n"+(term.Evidence.Count==0?"此词条没有自动提取证据。":string.Join("\n\n",term.Evidence.Select(v=>$"会话 {v.SessionId}\n片段 {v.SegmentId} · 原文版本 {v.SourceRevision} · 编辑版本 {v.EditRevision}\n{v.Quote}"))));}
     private async void TermImport_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>
     {
         var file=await PickOpenAsync(".txt",".csv",".json");if(file==null)return;if(new FileInfo(file).Length>5*1024*1024)throw new ArgumentException("导入文件最多 5 MiB。");

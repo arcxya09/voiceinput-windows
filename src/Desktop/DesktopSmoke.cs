@@ -113,7 +113,7 @@ public static class DesktopSmoke
                 () => "The displayed transcript differs from the loaded history. Expected fixture: " + JsonSerializer.Serialize(text) +
                     "; actual fixture: " + JsonSerializer.Serialize(output.Text));
             Require(Find<TextBlock>(window, "BodyCount").Text.Contains(JsonCodec.Count(text).ToString()), "The Unicode body count did not update.");
-            await UntilAsync(() => Find<ListView>(window, "TermsGrid").Items.Count == 1, "The visible lexicon did not refresh.");
+            Require(Find<ListView>(window, "TermsGrid").Items.Count == 0, "The hidden vocabulary list rebuilt during dictation.");
             await UntilAsync(() => Find<TextBlock>(window, "StatusText").Text == "设置已保存。",
                 "The initial settings snapshot did not reach the live view.");
 
@@ -154,7 +154,7 @@ public static class DesktopSmoke
             await CheckManagementOperationGuardAsync(window);
             await CheckPreviewEventBridgeAsync(window, controller);
             checks.Add("Management operations block a new voice turn for their entire await and release the guard on failure");
-            checks.Add("Production controller snapshots and the real MainWindow event bridge preserve final-only and canceled text, reject old turns, and dismiss once");
+            checks.Add("The tray switches between idle and recording refresh rates, preserves final-only and canceled text, rejects old turns, and dismisses once");
 
             window.ShowPage(1);
             Stage("Invoke native history search");
@@ -213,6 +213,15 @@ public static class DesktopSmoke
                 }
             }
             checks.Add("Header status keeps its right margin on all five pages; Help has no horizontal overflow and its refresh button stays inside the viewport");
+            window.ShowPage(2);
+            await UntilAsync(() => Find<ListView>(window, "TermsGrid").Items.Count == 1, "The vocabulary list did not refresh when opened.");
+            var learnButton = Find<Button>(window, "DomainRefreshButton");
+            Require(Equals(learnButton.Content, "设置听写学习"), "Learning was offered as active before opt-in.");
+            var learnPeer = FrameworkElementAutomationPeer.CreatePeerForElement(learnButton) ?? new ButtonAutomationPeer(learnButton);
+            ((IInvokeProvider)learnPeer.GetPattern(PatternInterface.Invoke)).Invoke();
+            await UntilAsync(() => Find<TabView>(window, "SettingsTabs").SelectedItem == Find<TabViewItem>(window, "LexiconSettingsTab")
+                && Find<FrameworkElement>(window, "SettingsPage").Visibility == Visibility.Visible, "Learning setup did not open vocabulary settings.");
+            Require(!controller.Settings.DomainLexiconEnabled, "Opening learning settings changed the saved opt-in.");
             window.ShowPage(2);
             var vocabulary = Find<TabView>(window, "VocabularyTabs");
             Require(vocabulary.TabItems.Count >= 3, "The vocabulary workspace is missing a tab.");
@@ -753,13 +762,19 @@ public static class DesktopSmoke
         var overlay = window.RecognitionOverlay;
         var preview = Find<TextBlock>(overlay, "OverlayPreview");
         var status = Find<TextBlock>(overlay, "OverlayStatus");
+        bool wasVisible = window.AppWindow.IsVisible;
         var session = new SessionData { Title = "Final preview event fixture", ProjectId = controller.Settings.ProjectId };
         var segment = new SegmentData { SessionId = session.Id, TaskId = "preview-smoke", TaskOrder = 1, SentenceId = 1,
             RawText = "你好", FinalText = "你好", AsrState = AsrState.Confirmed, OutputState = OutputState.Published, SourceRevision = 1 };
         try
         {
+            window.Hide();
+            await UntilAsync(() => window.RenderInterval >= TimeSpan.FromSeconds(1),
+                "The hidden manager kept the recording refresh cadence while idle.");
             await controller.Repository.SaveSegmentAsync(session, segment);
             source.Start(session.Id);
+            await UntilAsync(() => window.RenderInterval == TimeSpan.FromMilliseconds(75) && overlay.AppWindow.IsVisible,
+                "Starting a turn from the tray did not wake the recording preview.");
             // No partial preview is emitted. The latest controller snapshot is
             // already terminal when the next 75 ms render consumes it.
             await controller.LoadSessionAsync(session);
@@ -768,6 +783,7 @@ public static class DesktopSmoke
             source.Complete(completed);
             await UntilAsync(() => preview.Text == "你好" && status.Text == "听写完成", "The production event bridge lost a final-only short utterance.");
 
+            Require(window.RenderInterval >= TimeSpan.FromSeconds(1), "A completed turn kept the hidden manager on its recording timer.");
             await Task.Delay(1600);
             source.Complete(completed);
             source.Remind(new("上一段仍在整理", session.Id));
@@ -808,6 +824,7 @@ public static class DesktopSmoke
         finally
         {
             overlay.Clear();
+            if (wasVisible) window.Show();
             await controller.DeleteSessionAsync(session);
             if (original.Session != null) await controller.LoadSessionAsync(original.Session);
         }

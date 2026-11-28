@@ -36,7 +36,7 @@ public static class TextDelivery
 {
     public static string CaptureCode="Ready",SentText="",CopiedText="",DirectMode="Unsupported",TypedText="";
     public static int Sends,Copies,CopyAttempts,Types,TypeAttempts;
-    public static bool ClipboardBusy,BlockPaste,ClipboardChangesBeforePaste,PauseBeforeCopy,PauseBeforeSend;
+    public static bool ReplaceClipboardDuringDirect, ClipboardBusy,BlockPaste,ClipboardChangesBeforePaste,PauseBeforeCopy,PauseBeforeSend;
     public static TaskCompletionSource CopyEntered=NewGate(),CopyRelease=NewGate(),SendEntered=NewGate(),SendRelease=NewGate(),CancellationObserved=NewGate();
     private static TaskCompletionSource NewGate()=>new(TaskCreationOptions.RunContinuationsAsynchronously);
     public static uint Sequence {get;private set;}
@@ -50,7 +50,8 @@ public static class TextDelivery
         bool native=CaptureCode is "Unavailable" or "NotEditable";
         return Task.FromResult(new TargetCapture((CaptureCode=="Ready"||native)&&valid()?new(target,native?"":"test",native?"":"test",!native):null,CaptureCode,"提供程序不可用"));
     }
-    public static async Task<DeliveryResult> CopyAsync(string text,Func<bool> valid,CancellationToken token)
+    public static async Task<DeliveryResult> CopyAsync(string text,Func<bool> valid,CancellationToken token,
+        uint? expectedSequence=null, bool manual=false)
     {
         CopyAttempts++;
         if(PauseBeforeCopy)
@@ -61,6 +62,7 @@ public static class TextDelivery
         // The real boundary reports unconfirmed/cancelled copies as CopyFailed;
         // production PTT must retain the explicit cancellation as the turn outcome.
         if(!valid()||token.IsCancellationRequested)return new("CopyFailed","未能确认正文已复制") {Diagnostic="CopyCancelledBeforeWrite"};
+        if(expectedSequence.HasValue && expectedSequence != Sequence) return new("CopyFailed","剪贴板已变化，请从托盘选择“复制最近结果”。");
         if(ClipboardBusy)return new("CopyFailed","剪贴板正被其他软件占用，可手动复制");
         Copies++;CopiedText=text;
         return new("Copied","已复制，可粘贴") {ClipboardSequence=++Sequence};
@@ -74,6 +76,7 @@ public static class TextDelivery
         if(DirectMode=="Unsupported"||!valid()||token.IsCancellationRequested||Win32.Window!=FocusObservation.Stable)
             return Task.FromResult(new DeliveryResult("Unsupported","未直接输入。") {Diagnostic="StubUnsupported"});
         Types++;TypedText=text;dispatched?.Invoke();
+        if (ReplaceClipboardDuringDirect) Sequence++;
         return Task.FromResult(DirectMode=="Partial"
             ?new DeliveryResult("Partial","只输入了部分文字，请核对目标内容。不会自动重发。",2) {Diagnostic="UnicodeInputPartial"}
             :new DeliveryResult("Sent","已直接输入到光标处，剪贴板未改动。",text.Length*2) {Diagnostic="UnicodeInput"});
@@ -96,7 +99,7 @@ public static class TextDelivery
     }
     public static void Reset()
     {
-        CaptureCode="Ready";Sends=Copies=CopyAttempts=Types=TypeAttempts=0;SentText=CopiedText=TypedText="";DirectMode="Unsupported";ClipboardBusy=BlockPaste=ClipboardChangesBeforePaste=PauseBeforeCopy=PauseBeforeSend=false;Sequence=10;
+        CaptureCode="Ready";Sends=Copies=CopyAttempts=Types=TypeAttempts=0;SentText=CopiedText=TypedText="";DirectMode="Unsupported";ReplaceClipboardDuringDirect=ClipboardBusy=BlockPaste=ClipboardChangesBeforePaste=PauseBeforeCopy=PauseBeforeSend=false;Sequence=10;
         CopyEntered=NewGate();CopyRelease=NewGate();SendEntered=NewGate();SendRelease=NewGate();CancellationObserved=NewGate();
         Win32.Target=new(new IntPtr(11),new IntPtr(12),13,14);Win32.Window=Win32.Focus=FocusObservation.Stable;
     }

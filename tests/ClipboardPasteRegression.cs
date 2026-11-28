@@ -90,7 +90,7 @@ internal static class ClipboardPasteRegression
 
         await test("2.1.5 准备失败、取消和异常均终止且不重试", async () =>
         {
-            foreach (string failure in new[] { "null", "throw", "canceled" })
+            foreach (string failure in new[] { "null", "zero-sequence", "throw", "canceled" })
             {
                 int preparations = 0, sends = 0;
                 var result = await ClipboardPaste.SendAsync("正文。", (_, _) =>
@@ -100,6 +100,7 @@ internal static class ClipboardPasteRegression
                     {
                         "throw" => throw new InvalidOperationException("clipboard busy"),
                         "canceled" => Task.FromCanceled<uint?>(new CancellationToken(true)),
+                        "zero-sequence" => Task.FromResult<uint?>(0),
                         _ => Task.FromResult<uint?>(null)
                     };
                 }, _ => true, () => true, () => { sends++; return 4; }, CancellationToken.None);

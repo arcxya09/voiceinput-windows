@@ -82,7 +82,10 @@ public sealed partial class AppController
         try
         {
             while (await clock.WaitForNextTickAsync(lifetime.Token))
+            {
                 await MaintainMemoryAsync();
+                await RetryDeferredDomainRefreshAsync();
+            }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
     }

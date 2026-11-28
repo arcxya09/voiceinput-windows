@@ -160,11 +160,20 @@ public record TermData
     public string PredictionReason { get; init; } = "";
     public string PredictionRelation { get; init; } = "";
     public string PredictionConfusion { get; init; } = "";
+    public string PredictionHeardForm { get; init; } = "";
     public string PredictionRisk { get; init; } = "";
     public int PredictionRelevance { get; init; }
     public int PredictionDifficulty { get; init; }
     public bool PredictionExtended { get; init; }
-    [JsonIgnore] public string OriginLabel => Origin == "Predicted" ? "AI 预测易错词 · 低权重试用" : Origin == "Extracted" ? "历史提取" : "个人词条";
+    [JsonIgnore] public string OriginLabel => Origin switch
+    {
+        "Predicted" when PredictionHeardForm.Length > 0 => "历史听写疑似误识 · 热词试用",
+        "Predicted" => "AI 预测易错词 · 低权重试用",
+        "Extracted" => "历史提取",
+        "AiGenerated" => "AI 领域生成",
+        "CorrectionLearning" => "已确认纠错",
+        _ => "个人词条"
+    };
     [JsonIgnore] public long UsageCount { get; init; }
     [JsonIgnore] public long CorrectionCount { get; init; }
     [JsonIgnore] public DateTimeOffset? LastUsedAt { get; init; }
@@ -187,6 +196,12 @@ public record TermData
     [JsonIgnore] public string Key => Scope + "\n" + Text.Trim().Normalize(NormalizationForm.FormC);
     [JsonIgnore] public string StateLabel => State switch { TermState.Candidate => "待确认", TermState.Enabled => "已启用", _ => "已禁用" };
     [JsonIgnore] public string ScopeLabel => Scope == "*" ? "全局" : "本项目";
+    public TermData WithoutPrediction() => this with
+    {
+        PredictionHeardForm = "", PredictionConfusion = "", PredictionReason = "", PredictionRelation = "",
+        PredictionRisk = "", PredictionTopic = "", PredictionRelevance = 0, PredictionDifficulty = 0, PredictionExtended = false
+    };
+
     public void Validate()
     {
         if (JsonCodec.Count(Text.Trim()) is < 1 or > 64 || Text.Any(char.IsControl) || !Text.Any(char.IsLetterOrDigit)) throw new ArgumentException("词条应为 1—64 个字符，不能只含标点或控制字符。");

@@ -17,7 +17,7 @@ public static class TermExchange
                 var term=JsonSerializer.Deserialize<TermData>(item.GetRawText(),JsonCodec.Options)??throw new ArgumentException("词条格式无效。");
                 if(item.TryGetProperty("enabled",out var enabled)&&enabled.ValueKind is JsonValueKind.True or JsonValueKind.False)term=term with{State=enabled.GetBoolean()?TermState.Enabled:TermState.Disabled};
                 if(item.TryGetProperty("protect_in_polish",out var protect)&&protect.ValueKind is JsonValueKind.True or JsonValueKind.False)term=term with{Protect=protect.GetBoolean()};
-                result.Add(term with{Id=JsonCodec.Id(),Scope=term.Scope=="*"?"*":project,Revision=1,Origin="Imported",Evidence=[],UpdatedAt=DateTimeOffset.UtcNow});
+                result.Add(term.WithoutPrediction() with{Id=JsonCodec.Id(),Scope=term.Scope=="*"?"*":project,Revision=1,Origin="Imported",Evidence=[],UpdatedAt=DateTimeOffset.UtcNow});
             }
         }
         else if(extension.Equals(".csv",StringComparison.OrdinalIgnoreCase))
@@ -45,7 +45,7 @@ public static class TermExchange
         foreach(var term in result){term.Validate();if(!Enum.IsDefined(term.State))throw new ArgumentException("词条状态无效。");}
         return result.DistinctBy(t=>t.Key,StringComparer.Ordinal).ToArray();
     }
-    public static string Export(IEnumerable<TermData> terms)=>JsonSerializer.Serialize(new{schemaVersion=1,terms=terms.Select(t=>t with{Evidence=[]})},new JsonSerializerOptions(JsonCodec.Options){WriteIndented=true});
+    public static string Export(IEnumerable<TermData> terms)=>JsonSerializer.Serialize(new{schemaVersion=1,terms=terms.Select(t=>t.WithoutPrediction() with{Evidence=[]})},new JsonSerializerOptions(JsonCodec.Options){WriteIndented=true});
     private static List<string[]> Csv(string input)
     {
         var rows=new List<string[]>();var row=new List<string>();var field=new StringBuilder();bool quoted=false;
