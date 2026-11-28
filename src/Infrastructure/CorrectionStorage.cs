@@ -32,6 +32,10 @@ public sealed partial class MemoryRepository
     }
     private void SaveCorrection(SqliteConnection c,CorrectionCandidate value)
     {
+        // Undo needs the user's vocabulary settings, not another copy of the
+        // source quotes or the model's suspected heard form and explanations.
+        if (value.PriorTerm is { } prior)
+            value = value with { PriorTerm = prior.WithoutPrediction() with { Evidence = [] } };
         using var command=Command(c,"INSERT INTO corrections(id,project,revision,payload) VALUES($id,$p,$r,$b) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",("$id",value.Id),("$p",value.ProjectId),("$r",value.Revision),("$b",Pack(value)));
         command.ExecuteNonQuery();
     }
@@ -109,10 +113,8 @@ public sealed partial class MemoryRepository
             // Sibling mapping changes are not a manual edit of the vocabulary. Keep their
             // rollback watermark current while retaining guards against actual later user edits.
             foreach(var decision in baseline.Owners)
-                SaveCorrection(c,decision with{PriorTerm=baseline.Prior is null?null:baseline.Prior with{Evidence=[]},AppliedTermRevision=result.Revision,Revision=decision.Revision+1});
-            // Keep only vocabulary settings for undo; do not duplicate historic source text in a backup snapshot.
-            var prior=baseline.Prior;
-            SaveCorrection(c,candidate with{State=CorrectionState.Learned,Revision=candidate.Revision+1,LearnedText=word,LearnedScope=approval.Scope,LearnedAlias=alias,AutomaticReplacement=approval.AutomaticReplacement,TermId=result.Id,AppliedTermRevision=result.Revision,PriorTerm=prior is null?null:prior with{Evidence=[]}});
+                SaveCorrection(c,decision with{PriorTerm=baseline.Prior,AppliedTermRevision=result.Revision,Revision=decision.Revision+1});
+            SaveCorrection(c,candidate with{State=CorrectionState.Learned,Revision=candidate.Revision+1,LearnedText=word,LearnedScope=approval.Scope,LearnedAlias=alias,AutomaticReplacement=approval.AutomaticReplacement,TermId=result.Id,AppliedTermRevision=result.Revision,PriorTerm=baseline.Prior});
             MarkCorrectionDecision(c,id,true);
             foreach(var source in learnUsage?sources:[])
             {
@@ -206,11 +208,11 @@ public sealed partial class MemoryRepository
         bool shared=related.Any(d=>d.Id!=id);
         var baseline=CorrectionBaseline(current,related);
         foreach(var owner in baseline.Owners.Where(d=>d.Id!=id))
-            SaveCorrection(c,owner with{PriorTerm=baseline.Prior is null?null:baseline.Prior with{Evidence=[]},AppliedTermRevision=current!.Revision,Revision=owner.Revision+1});
+            SaveCorrection(c,owner with{PriorTerm=baseline.Prior,AppliedTermRevision=current!.Revision,Revision=owner.Revision+1});
         if(current!=null&&!shared)
         {
             if(current.Revision!=value.AppliedTermRevision)throw new InvalidOperationException("该词条在学习后又被修改，已保留最新设置。请到词库中手动调整或删除。");
-            if(baseline.Prior!=null)SaveTerm(c,baseline.Prior with{Evidence=current.Evidence,Revision=current.Revision+1,UpdatedAt=DateTimeOffset.UtcNow});
+            if(baseline.Prior!=null)SaveTerm(c,baseline.Prior.WithoutPrediction() with{Evidence=current.Evidence,Revision=current.Revision+1,UpdatedAt=DateTimeOffset.UtcNow});
             else{Tombstone(c,"term",current.Id);using var remove=Command(c,"DELETE FROM terms WHERE id=$id",("$id",current.Id));remove.ExecuteNonQuery();}
         }
         SaveCorrection(c,value with{State=CorrectionState.Ignored,Revision=value.Revision+1,TermId=null,PriorTerm=null,AppliedTermRevision=0,LearnedText="",LearnedScope=""});MarkCorrectionDecision(c,id,true);tx.Commit();

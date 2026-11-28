@@ -92,6 +92,25 @@ internal static class LexiconReviewRegression
             await Reject(()=>f.Repo.RevokeCorrectionAsync(a.Id,"default"));
             Check((await f.Repo.TermsAsync("default")).Single().Weight==5);
         });
+        await test("纠错撤销快照不保存模型推测，旧快照恢复时仍剔除已撤回的解释与历史", async () =>
+        {
+            await using var f = await Fixture.Create();
+            var original = new TermData { Text = "JUNA", Origin = "Predicted", Weight = 1, Protect = false,
+                PredictionHeardForm = "旧听写原文", PredictionTopic = "旧话题", PredictionReason = "旧解释" };
+            await f.Repo.SaveTermAsync(original);
+            var learned = await f.Learn("朱娜", original.Text);
+            var decision = (await f.Repo.CorrectionsAsync("default")).Single();
+            Check(decision.PriorTerm is { PredictionHeardForm: "", PredictionTopic: "", PredictionReason: "", Evidence.Count: 0 },
+                "确认纠错时在撤销快照中重复保存了模型推测");
+            var legacy = original with { Evidence = [new("deleted-session", "deleted-segment", 1, 0, "已撤回的原句", false)] };
+            await f.ReplaceDecision(decision with { PriorTerm = legacy });
+            await f.Reopen();
+            await f.Repo.RevokeCorrectionAsync(learned.Id, "default");
+            var restored = (await f.Repo.TermsAsync("default")).Single();
+            Check(restored.Text == original.Text && restored.Weight == 1 && !restored.Pinned && !restored.Protect
+                && restored.PredictionHeardForm == "" && restored.PredictionTopic == "" && restored.PredictionReason == ""
+                && restored.Evidence.Count == 0, "旧撤销快照恢复了历史推测或覆盖了原先的词条设置");
+        });
         await test("旧版本多别名授权和回退链在升级后可恢复，无需重新授权已开启规则",async()=>
         {
             await using var f=await Fixture.Create();var a=await f.Learn("朱娜","JUNA");var first=(await f.Repo.TermsAsync("default")).Single();var b=await f.Learn("尤娜","JUNA");
