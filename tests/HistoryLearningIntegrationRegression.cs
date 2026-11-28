@@ -106,6 +106,22 @@ internal static class HistoryLearningIntegrationRegression
             }
         });
 
+        await test("历史样本与当前会话的修订号不同，在发出 DeepSeek 请求前停止", async () =>
+        {
+            await using var f = await ControllerFixture.Create(Predict);
+            var first = await f.Seed(First);
+            await f.Seed(Second);
+            var revised = first.Segment with { RawText = "本轮已重新识别，等待保存。", SourceRevision = 2, Revision = 2 };
+            await f.App.Repository.SaveSegmentAsync(first.Session, revised);
+            await f.App.LoadSessionAsync(first.Session);
+            await f.App.SaveSettingsAsync(f.App.Settings with { DomainLexiconEnabled = true }, f.App.Keys);
+            // Recreate the old read snapshot deterministically while leaving the
+            // live actor and its pending-write state unchanged.
+            await f.App.Repository.SaveSegmentAsync(first.Session, first.Segment with { Revision = 3 });
+            await f.App.RefreshDomainLexiconAsync(false);
+            Check(f.Calls == 0 && f.App.Terms.Count == 0, "过时的原文越过了发送前的版本检查");
+        });
+
         await test("历史整理占用词库任务时合并后台学习请求，空闲后无需再听写即可学习", async () =>
         {
             var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -18,10 +18,15 @@ public sealed partial class AppController
         if (project != null && project == Settings.ProjectId) await RefreshDomainLexiconAsync(false);
     }
 
-    // A late database read must not restore hints derived from text already edited in memory.
-    private bool ProfileMatchesCurrentEdits(DomainProfile? profile) => profile == null || engine == null
-        || !profile.Sources.Any(e => e.SessionId == engine.Session.Id && (!engine.Session.AllowLearning
-            || engine.Segments.Any(s => s.Id == e.SegmentId && (s.EditRevision != e.EditRevision || s.SourceRevision != e.SourceRevision || s.OutputState != OutputState.Published))));
+    // Check the actor's live revision as well as the saved copy. A read can
+    // finish while a user's edit or loss of learning consent is still saving.
+    private bool MatchesLiveDomainSource(string sessionId, string segmentId, long sourceRevision, long editRevision) =>
+        engine == null || engine.Session.Id != sessionId || (engine.Session.AllowLearning &&
+        engine.Segments.Any(s => s.Id == segmentId && s.AsrState == AsrState.Confirmed && s.OutputState == OutputState.Published
+            && s.SourceRevision == sourceRevision && s.EditRevision == editRevision));
+
+    private bool ProfileMatchesCurrentEdits(DomainProfile? profile) => profile == null
+        || profile.Sources.All(e => MatchesLiveDomainSource(e.SessionId, e.SegmentId, e.SourceRevision, e.EditRevision));
     public string DomainReport()
     {
         var profile = domainProfile;
@@ -82,7 +87,9 @@ public sealed partial class AppController
             var disabled = await OnActor(() =>
             {
                 if (knowledgeEpoch != epoch || Settings.ProjectId != project || !Settings.DomainLexiconEnabled
-                    || !Settings.SaveMemory || !Settings.AllowLearning) throw new OperationCanceledException(cancelled.Token);
+                    || !Settings.SaveMemory || !Settings.AllowLearning || samples.Any(s =>
+                        !MatchesLiveDomainSource(s.Session.Id, s.Segment.Id, s.Segment.SourceRevision, s.Segment.EditRevision)))
+                    throw new OperationCanceledException(cancelled.Token);
                 return terms.Where(t => t.State == TermState.Disabled && (t.Scope == project || t.Scope == "*")).Select(t => t.Text)
                     .Concat(suppressed.Where(s => s.StartsWith(project + "\n", StringComparison.Ordinal) || s.StartsWith("*\n", StringComparison.Ordinal))
                         .Select(s => s.Split('\n', 2)[1])).ToArray();
