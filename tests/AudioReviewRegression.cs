@@ -38,35 +38,109 @@ internal static class AudioReviewRegression
                 Check(storage[0] == 0x5a && storage[^1] == 0x5a, "Wrote beyond the native packet's rented buffer slice");
             }
         }));
-        await test("可用的已选设备保持选择，默认模式只打开默认通信设备", () => Sync(() =>
+        static COMException MissingEndpoint() => new("Endpoint not found", unchecked((int)0x80070490));
+        await test("录音设备通知按本轮实际麦克风和默认角色决定是否停止", () => Sync(() =>
         {
-            var selected = new object(); var defaultDevice = new object();
-            int selectedCalls = 0, defaultCalls = 0;
-            object OpenSelected(string id) { Check(id == "saved-device", "Selected endpoint changed"); selectedCalls++; return selected; }
-            object OpenDefault() { defaultCalls++; return defaultDevice; }
-            Check(ReferenceEquals(AudioEndpointSelection.Open("saved-device", OpenSelected, OpenDefault, out bool fallback), selected)
-                && !fallback && selectedCalls == 1 && defaultCalls == 0, "An available selected microphone was substituted");
-            Check(ReferenceEquals(AudioEndpointSelection.Open("", OpenSelected, OpenDefault, out fallback), defaultDevice)
-                && !fallback && selectedCalls == 1 && defaultCalls == 1, "Default mode tried a stored endpoint");
+            const AudioEndpointSource console = AudioEndpointSource.Console, comm = AudioEndpointSource.Communications;
+            bool Affected(string? id, AudioEndpointSource? role, AudioEndpointSource source = console)
+                => AudioEndpointSelection.AffectsRecording("usb", source, id, role);
+            Check(Affected("USB", null) && !Affected("other", null), "Device removal ignored the active endpoint");
+            Check(!Affected("other", comm, AudioEndpointSource.Selected), "Explicit microphone followed a default change");
+            Check(Affected("other", console) && Affected(null, console), "A change to the fallback recording role was missed");
+            Check(Affected("headset", comm) && !Affected("USB", comm) && !Affected(null, comm),
+                "A higher-priority default must point to a different device to interrupt capture");
+            Check(!Affected("other", AudioEndpointSource.Multimedia), "An unrelated lower-priority default interrupted capture");
+            Check(Affected("other", AudioEndpointSource.Multimedia, AudioEndpointSource.OnlyActive),
+                "A new default device was ignored during single-device fallback");
+            Check(AudioEndpointSelection.AffectsRecording(null, comm, null, comm)
+                && !AudioEndpointSelection.AffectsRecording(null, comm, "new", console),
+                "Pending default selection should only respond to communications role changes");
         }));
-        await test("仅已断开、禁用或明确失效的选定麦克风回退默认一次", () => Sync(() =>
+        static Exception Failure(Action attempt)
+        {
+            try { attempt(); }
+            catch (Exception error) { return error; }
+            throw new Exception("Expected endpoint selection to fail");
+        }
+
+        await test("已选麦克风断开后临时使用通信设备，重连后下一轮恢复已选设备", () => Sync(() =>
         {
             foreach (Exception unavailable in new Exception[]
             {
-                new AudioEndpointUnavailableException(),
-                new COMException("Endpoint no longer exists", unchecked((int)0x80070490)),
-                new COMException("Endpoint invalidated during activation", unchecked((int)0x88890004))
+                MissingEndpoint(), new AudioEndpointUnavailableException(),
+                new COMException("Endpoint invalidated", unchecked((int)0x88890004))
             })
             {
-                int selectedCalls = 0, defaultCalls = 0; var defaultDevice = new object();
-                object OpenSelected(string id) { selectedCalls++; throw unavailable; }
-                object OpenDefault() { defaultCalls++; return defaultDevice; }
-                var result = AudioEndpointSelection.Open("saved-device", OpenSelected, OpenDefault, out bool fallback);
-                Check(ReferenceEquals(result, defaultDevice) && fallback && selectedCalls == 1 && defaultCalls == 1,
-                    "An unavailable selected endpoint did not fall back exactly once");
+                bool reconnected = false;
+                var opened = new List<string>();
+                string Open(string id)
+                {
+                    opened.Add(id);
+                    if (id == "saved" && !reconnected) throw unavailable;
+                    return id;
+                }
+                string DefaultId(AudioEndpointSource role) => role == AudioEndpointSource.Communications
+                    ? "headset" : throw new Exception("Unexpected default role");
+                IReadOnlyList<string> ActiveIds() => throw new Exception("Unexpected inventory lookup");
+
+                string result = AudioEndpointSelection.Open("saved", Open, DefaultId, ActiveIds, out var source);
+                Check(result == "headset" && source == AudioEndpointSource.Communications
+                    && opened.SequenceEqual(["saved", "headset"]), "Unavailable selection did not use the communications device");
+                reconnected = true;
+                result = AudioEndpointSelection.Open("saved", Open, _ => throw new Exception("Unexpected default lookup"), ActiveIds, out source);
+                Check(result == "saved" && source == AudioEndpointSource.Selected && opened.SequenceEqual(["saved", "headset", "saved"]),
+                    "Reconnected selected device was not restored");
             }
         }));
-        await test("麦克风权限、占用、格式和未知故障保留原异常且不切换设备", () => Sync(() =>
+        await test("按通信、常规、多媒体顺序查找 Windows 默认录音设备", () => Sync(() =>
+        {
+            AudioEndpointSource[] roles = [AudioEndpointSource.Communications, AudioEndpointSource.Console, AudioEndpointSource.Multimedia];
+            for (int index = 0; index < roles.Length; index++)
+            {
+                var queried = new List<AudioEndpointSource>();
+                string DefaultId(AudioEndpointSource role)
+                {
+                    queried.Add(role);
+                    return role == roles[index] ? "available" : throw MissingEndpoint();
+                }
+                string result = AudioEndpointSelection.Open("", id => id, DefaultId,
+                    () => throw new Exception("Unexpected inventory lookup"), out var source);
+                Check(result == "available" && source == roles[index] && queried.SequenceEqual(roles.Take(index + 1)),
+                    "Wrong default input role, or search continued past the first available role");
+            }
+        }));
+        await test("已选设备和多个默认角色指向同一失效端点时只尝试打开一次", () => Sync(() =>
+        {
+            var opened = new List<string>();
+            string Open(string id)
+            {
+                opened.Add(id);
+                return id == "stale" ? throw MissingEndpoint() : id;
+            }
+            string result = AudioEndpointSelection.Open("stale", Open, role => role == AudioEndpointSource.Multimedia ? "active" : "stale",
+                () => throw new Exception("Unexpected inventory lookup"), out var source);
+            Check(result == "active" && source == AudioEndpointSource.Multimedia && opened.SequenceEqual(["stale", "active"]),
+                "Stale endpoint was reopened or the usable multimedia microphone was skipped");
+
+            opened.Clear();
+            var error = Failure(() => AudioEndpointSelection.Open("", Open, _ => "stale", () => ["stale"], out _));
+            Check(error.HResult == MissingEndpoint().HResult && opened.SequenceEqual(["stale"]),
+                "A stale device was reopened after inventory listed it again");
+        }));
+        await test("无默认设备时可使用唯一活动麦克风，多台时要求明确选择，无设备保留 HRESULT", () => Sync(() =>
+        {
+            var missing = MissingEndpoint();
+            string DefaultId(AudioEndpointSource role) => throw missing;
+            string only = AudioEndpointSelection.Open("", id => id, DefaultId, () => ["only"], out var source);
+            Check(only == "only" && source == AudioEndpointSource.OnlyActive, "Sole active microphone was not used");
+
+            string UnexpectedOpen(string id) => throw new Exception("Unexpected microphone activation");
+            var ambiguous = Failure(() => AudioEndpointSelection.Open("", UnexpectedOpen, DefaultId, () => ["left", "right"], out _));
+            Check(ambiguous is AudioEndpointChoiceRequiredException, "Selected an arbitrary microphone when multiple devices were active");
+            var none = Failure(() => AudioEndpointSelection.Open("", UnexpectedOpen, DefaultId, () => [], out _));
+            Check(ReferenceEquals(none, missing), "Missing device HRESULT or exception was replaced");
+        }));
+        await test("权限、占用、格式、音频服务和未知故障保留原异常并停止选择", () => Sync(() =>
         {
             foreach (Exception failure in new Exception[]
             {
@@ -79,26 +153,18 @@ internal static class AudioReviewRegression
                 new IOException("Unrelated I/O failure")
             })
             {
-                int selectedCalls = 0, defaultCalls = 0; Exception? observed = null;
-                object OpenSelected(string id) { selectedCalls++; throw failure; }
-                object OpenDefault() { defaultCalls++; return new object(); }
-                try { AudioEndpointSelection.Open("saved-device", OpenSelected, OpenDefault, out _); }
-                catch (Exception error) { observed = error; }
-                Check(ReferenceEquals(observed, failure) && selectedCalls == 1 && defaultCalls == 0,
-                    "A failed microphone was silently replaced or its original error was lost");
+                string Open(string id) => throw failure;
+                IReadOnlyList<string> ActiveIds() => throw new Exception("Unexpected inventory lookup");
+                string DefaultId(AudioEndpointSource role) => role == AudioEndpointSource.Communications
+                    ? "headset" : throw new Exception("Unexpected default role");
+                var selected = Failure(() => AudioEndpointSelection.Open("saved", Open,
+                    _ => throw new Exception("Unexpected default lookup"), ActiveIds, out _));
+                var duringOpen = Failure(() => AudioEndpointSelection.Open("", Open, DefaultId, ActiveIds, out _));
+                var duringLookup = Failure(() => AudioEndpointSelection.Open("", id => id,
+                    role => role == AudioEndpointSource.Communications ? throw failure : "other", ActiveIds, out _));
+                Check(ReferenceEquals(selected, failure) && ReferenceEquals(duringOpen, failure) && ReferenceEquals(duringLookup, failure),
+                    "An unrelated error was swallowed or a different microphone was tried");
             }
-        }));
-        await test("回退默认麦克风失败不会重试，也不丢失默认设备的原异常", () => Sync(() =>
-        {
-            int defaultCalls = 0;
-            var unavailable = new COMException("Selected endpoint missing", unchecked((int)0x80070490));
-            var defaultError = new COMException("No default endpoint", unchecked((int)0x80070490));
-            object OpenSelected(string id) => throw unavailable;
-            object OpenDefault() { defaultCalls++; throw defaultError; }
-            Exception? observed = null;
-            try { AudioEndpointSelection.Open("saved-device", OpenSelected, OpenDefault, out _); }
-            catch (Exception error) { observed = error; }
-            Check(ReferenceEquals(observed, defaultError) && defaultCalls == 1, "Default microphone failure was retried or replaced");
         }));
         await test("原生采样首包标记兼容，后续位置连续才能接受", () => Sync(() =>
         {

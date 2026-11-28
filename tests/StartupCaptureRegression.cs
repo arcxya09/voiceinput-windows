@@ -260,6 +260,21 @@ static partial class StartupCaptureRegression
             }
         });
 
+        await test("多台活动麦克风均无可用默认角色时提示选择设备，诊断保留底层 HRESULT", async () =>
+        {
+            var cause = new COMException("PRIVATE_ENDPOINT", unchecked((int)0x80070490));
+            var failed = new Turn { ConstructionFailure = new AudioEndpointChoiceRequiredException(cause) };
+            await using var f = await Fixture.Create(failed, new Turn());
+            Check(!await f.Start().WaitAsync(Budget), "麦克风选择不明确时仍启动录音。");
+            string status = (await f.App.SnapshotAsync()).Status;
+            Check(status.Contains("设置") && status.Contains("选择") && !status.Contains("未找到可用麦克风"),
+                "多台可用麦克风的选择提示被无设备提示覆盖：" + status);
+            Check(f.App.Diagnostic.Contains("OpeningMicrophone") && f.App.Diagnostic.Contains("0x80070490")
+                && !f.App.Diagnostic.Contains("PRIVATE_ENDPOINT"), "麦克风选择失败的诊断遗漏原始错误码或包含设备消息。");
+            Check(await f.Start().WaitAsync(Budget), "选择失败后下一轮无法重试。");
+            await f.App.StopAsync(false).WaitAsync(Budget);
+        });
+
         await test("2.1.9 WASAPI启动失败及清理异常保留原始内层HRESULT，所有资源仍清理并可重试", async () =>
         {
             var failed = new Turn
