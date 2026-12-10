@@ -13,12 +13,14 @@ public partial class MainWindow
     {
         source.TurnStarted += turnId => UI(() =>
         {
+            MarkVoiceActivity();
             if (!voicePreview.Begin(turnId)) return;
             UpdateRenderInterval();
             overlay.BeginTurn();
         });
         source.TurnCompleted += result => UI(() =>
         {
+            MarkVoiceActivity();
             if (voicePreview.Complete(result) is not { } frame) return;
             ShowPreviewFrame(frame);
             UpdateRenderInterval();

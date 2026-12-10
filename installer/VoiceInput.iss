@@ -194,8 +194,20 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Attempt: Integer;
 begin
   Result := '';
+  { Child helpers such as the UI Automation worker release their image handle
+    shortly after the parent process exits during a silent in-app update. }
+  if UpdateParentExited then
+  begin
+    for Attempt := 1 to 20 do
+    begin
+      if not ApplicationIsInUse then Exit;
+      Sleep(250);
+    end;
+  end;
   if ApplicationIsInUse then Result := CustomMessage('CloseVoiceInput');
 end;
 

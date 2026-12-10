@@ -62,6 +62,7 @@ static class ControllerRegression
         await test("R04 全文保存失败计入未保存，持续失败不报成功，恢复后重试持久化",async()=>
         {
             await using var f=await ControllerFixture.Create((_,_)=>Task.FromResult(ControllerFixture.Reply("这个方案我们先试一下。")));
+            await f.App.SaveSettingsAsync(f.App.Settings with{PolishEnabled=true},f.App.Keys);
             var source=await f.Seed("嗯，这个方案我们先试一下。");await f.App.LoadSessionAsync(source.Session);
             f.Protector.Fail=j=>j.TryGetProperty("wholePolishState",out var s)&&s.GetString()=="Completed";
             await f.App.FinishCurrentAsync();Check((await f.App.SnapshotAsync()).Unsaved>0);

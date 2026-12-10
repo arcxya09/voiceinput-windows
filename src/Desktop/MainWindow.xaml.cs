@@ -28,7 +28,7 @@ public partial class MainWindow : Window
     private TranscriptSnapshot? pending;
     private bool? displayedManagementBusy;
     private CancellationTokenSource? search;
-    private bool ready,updating,closed,shuttingDown,microphoneTesting;
+    private bool ready,updating,closed,shuttingDown,microphoneTesting,settingsFormLoaded;
     private bool savingSettings,changingProject,changingLearning,updatingLearning,testingConnection,extractingCurrent;
     private int managementOperations;
     private bool ManagementOperationBusy=>Volatile.Read(ref managementOperations)>0||Dialogs.IsOpen||pickerOpen||correctionBusy||extractingHistory||extractingCurrent||generatingTerms||importingGenerated||testingPrompt||testingConnection||microphoneTesting||savingSettings||changingProject||changingLearning;
@@ -48,6 +48,7 @@ public partial class MainWindow : Window
         AppWindow.Changed += (_, change) =>
         {
             if (!change.DidVisibilityChange || closed) return;
+            if (AppWindow.IsVisible) MarkWindowFocused();
             UpdateRenderInterval();
             RefreshVisibleVocabulary();
         };
@@ -98,7 +99,7 @@ public partial class MainWindow : Window
     {
         UpdateRenderInterval();
         bool busy = ManagementBusy;
-        if(busy||AppWindow.IsVisible||trayMenu?.IsOpen==true)idleUpdateSince=DateTimeOffset.UtcNow;
+        if(ptt?.Busy==true||(voicePreview.TurnId!=null&&!voicePreview.IsCompleted))MarkVoiceActivity();
         if (displayedManagementBusy != busy)
         {
             displayedManagementBusy = busy;
@@ -151,7 +152,7 @@ public partial class MainWindow : Window
         tray.DoubleClick+=(_,_)=>UI(()=>{trayMenu.HideMenu();OpenManager();});
         tray.BalloonTipClicked+=(_,_)=>UI(()=>UpdateBalloon_Clicked(null,EventArgs.Empty));
     }
-    public void OpenManager(){Show();if(AppWindow.Presenter is OverlappedPresenter presenter)presenter.Restore();Activate();}
+    public void OpenManager(){MarkWindowFocused();Show();if(AppWindow.Presenter is OverlappedPresenter presenter)presenter.Restore();Activate();}
     private void EnsureIdle(){if(Volatile.Read(ref managementOperations)>0)throw new InvalidOperationException("管理操作尚未完成，请稍候。");if(correctionBusy)throw new InvalidOperationException("纠错学习操作尚未完成，请稍候。");if(savingSettings||changingProject||changingLearning)throw new InvalidOperationException("设置或项目切换正在保存，请稍候。");if(extractingHistory)throw new InvalidOperationException("全部历史词条提取尚未结束，请先取消或等待完成。");if(generatingTerms||importingGenerated)throw new InvalidOperationException("词库生成或导入尚未结束，请稍候或先取消生成。");if(testingPrompt)throw new InvalidOperationException("提示词试用尚未结束，请稍候。");if(testingConnection)throw new InvalidOperationException("连接测试尚未结束，请稍候。");if(microphoneTesting)throw new InvalidOperationException("麦克风测试尚未结束，请稍候。");if(ptt?.Busy==true)throw new InvalidOperationException("当前输入尚未完成，请松开快捷键并等待结果后再操作。");}
     private async Task Safe(Func<Task> fn){try{await fn();}catch(OperationCanceledException){StatusText.Text="操作已取消。";controller.Log.Write("UI","OperationCancelled");}catch(Exception e){controller.Log.Write("UI","OperationFailed",exception:e);await Dialogs.MessageAsync(this,"语音输入法",AppController.SafeError(e));}}
     internal bool CanStartVoiceTurn() => !ManagementOperationBusy && !updateInstalling && !Volatile.Read(ref shuttingDown)
@@ -328,7 +329,7 @@ public partial class MainWindow : Window
         AdaptiveAsrBox.IsChecked=s.AdaptiveAsrEnabled;
         PolishPromptBox.Text=s.EffectivePolishPrompt;GenerationRequirementBox.Text=s.GenerationRequirement;GenerationCountBox.Text=s.GenerationCount.ToString();GenerationScopeBox.SelectedIndex=s.GenerationGlobal?1:0;
         PolishBox.IsChecked=s.PolishEnabled;FastDeliveryBox.IsChecked=s.PreferFastDelivery;DirectInputBox.IsChecked=s.DirectInput;PreviousBox.IsChecked=s.PreviousContext;MemoryBox.IsChecked=s.SaveMemory;LearningBox.IsChecked=s.AllowLearning;AdaptiveLearningBox.IsChecked=s.AdaptiveLearningEnabled;CorrectionLearningBox.IsChecked=s.LearnCorrections;UseTermsBox.IsChecked=s.UseLexicon;DynamicTermsBox.IsChecked=s.DynamicLexicon;AutoExtractBox.IsChecked=s.AutoExtract;DomainLexiconBox.IsChecked=s.DomainLexiconEnabled;AsrContextBox.IsChecked=s.AsrContext;
-        GenerationMaxThinkingBox.IsChecked=s.GenerationMaxThinking;ParagraphBox.IsChecked=s.AutoParagraph;TrayBox.IsChecked=s.CloseToTray;RetentionBox.Text=s.RetentionDays?.ToString()??"";BudgetBox.Text=s.DailyExtractionTokens.ToString();SilenceBox.Text=s.SilenceMs.ToString();HoldBox.Text=s.HoldMs.ToString();MaxHoldBox.Text=s.MaxHoldSeconds.ToString();HotkeyBox.SelectedIndex=s.Hotkey switch{"F8"=>1,"F9"=>2,_=>0};await DevicesRefresh();
+        GenerationMaxThinkingBox.IsChecked=s.GenerationMaxThinking;ParagraphBox.IsChecked=s.AutoParagraph;TrayBox.IsChecked=s.CloseToTray;RetentionBox.Text=s.RetentionDays?.ToString()??"";BudgetBox.Text=s.DailyExtractionTokens.ToString();SilenceBox.Text=s.SilenceMs.ToString();HoldBox.Text=s.HoldMs.ToString();MaxHoldBox.Text=s.MaxHoldSeconds.ToString();HotkeyBox.SelectedIndex=s.Hotkey switch{"F8"=>1,"F9"=>2,_=>0};await DevicesRefresh();settingsFormLoaded=true;
     }
     private async Task DevicesRefresh()
     {
@@ -358,11 +359,12 @@ public partial class MainWindow : Window
     private AppSettings ReadSettings()
     {
         int Parse(TextBox box,string name){if(!int.TryParse(box.Text.Trim(),out int value))throw new ArgumentException(name+"应为整数。");return value;}
-        return controller.Settings with{SchemaVersion=4,AutoCheckUpdates=AutoCheckUpdateBox.IsChecked==true,AutoDownloadUpdates=AutoDownloadUpdateBox.IsChecked==true,AutoInstallUpdates=AutoInstallUpdateBox.IsChecked==true,Region=RegionBox.SelectedIndex==0?"cn-beijing":"ap-southeast-1",WorkspaceId=WorkspaceBox.Text.Trim(),LegacyEndpoint=LegacyBox.IsChecked==true,DeviceId=DeviceBox.SelectedValue as string??"",SmartPunctuationEnabled=SmartPunctuationBox.IsChecked==true,HighAccuracyEnabled=HighAccuracyBox.IsChecked==true,AdaptiveAsrEnabled=AdaptiveAsrBox.IsChecked==true,PolishEnabled=PolishBox.IsChecked==true,PreferFastDelivery=FastDeliveryBox.IsChecked==true,DirectInput=DirectInputBox.IsChecked==true,PolishPrompt=PolishRules.ResolvePrompt(PolishPromptBox.Text),GenerationRequirement=GenerationRequirementBox.Text.Trim(),GenerationCount=Parse(GenerationCountBox,"目标词数"),GenerationGlobal=GenerationScopeBox.SelectedIndex==1,GenerationMaxThinking=GenerationMaxThinkingBox.IsChecked==true,PreviousContext=PreviousBox.IsChecked==true,SaveMemory=MemoryBox.IsChecked==true,AllowLearning=LearningBox.IsChecked==true,AdaptiveLearningEnabled=AdaptiveLearningBox.IsChecked==true,LearnCorrections=CorrectionLearningBox.IsChecked==true,UseLexicon=UseTermsBox.IsChecked==true,DynamicLexicon=DynamicTermsBox.IsChecked==true,AutoExtract=AutoExtractBox.IsChecked==true,DomainLexiconEnabled=DomainLexiconBox.IsChecked==true,AsrContext=AsrContextBox.IsChecked==true,AutoParagraph=ParagraphBox.IsChecked==true,CloseToTray=TrayBox.IsChecked==true,RetentionDays=string.IsNullOrWhiteSpace(RetentionBox.Text)?null:Parse(RetentionBox,"保留天数"),DailyExtractionTokens=Parse(BudgetBox,"整理预算"),SilenceMs=Parse(SilenceBox,"断句停顿"),HoldMs=Parse(HoldBox,"长按阈值"),MaxHoldSeconds=Parse(MaxHoldBox,"最长按住时间"),Hotkey=HotkeyBox.SelectedIndex switch{1=>"F8",2=>"F9",_=>"RightCtrl"}};
+        return controller.Settings with{SchemaVersion=AppSettings.CurrentSchemaVersion,AutoCheckUpdates=AutoCheckUpdateBox.IsChecked==true,AutoDownloadUpdates=AutoDownloadUpdateBox.IsChecked==true,AutoInstallUpdates=AutoInstallUpdateBox.IsChecked==true,Region=RegionBox.SelectedIndex==0?"cn-beijing":"ap-southeast-1",WorkspaceId=WorkspaceBox.Text.Trim(),LegacyEndpoint=LegacyBox.IsChecked==true,DeviceId=DeviceBox.SelectedValue as string??"",SmartPunctuationEnabled=SmartPunctuationBox.IsChecked==true,HighAccuracyEnabled=HighAccuracyBox.IsChecked==true,AdaptiveAsrEnabled=AdaptiveAsrBox.IsChecked==true,PolishEnabled=PolishBox.IsChecked==true,PreferFastDelivery=FastDeliveryBox.IsChecked==true,DirectInput=DirectInputBox.IsChecked==true,PolishPrompt=PolishRules.ResolvePrompt(PolishPromptBox.Text),GenerationRequirement=GenerationRequirementBox.Text.Trim(),GenerationCount=Parse(GenerationCountBox,"目标词数"),GenerationGlobal=GenerationScopeBox.SelectedIndex==1,GenerationMaxThinking=GenerationMaxThinkingBox.IsChecked==true,PreviousContext=PreviousBox.IsChecked==true,SaveMemory=MemoryBox.IsChecked==true,AllowLearning=LearningBox.IsChecked==true,AdaptiveLearningEnabled=AdaptiveLearningBox.IsChecked==true,LearnCorrections=CorrectionLearningBox.IsChecked==true,UseLexicon=UseTermsBox.IsChecked==true,DynamicLexicon=DynamicTermsBox.IsChecked==true,AutoExtract=AutoExtractBox.IsChecked==true,DomainLexiconEnabled=DomainLexiconBox.IsChecked==true,AsrContext=AsrContextBox.IsChecked==true,AutoParagraph=ParagraphBox.IsChecked==true,CloseToTray=TrayBox.IsChecked==true,RetentionDays=string.IsNullOrWhiteSpace(RetentionBox.Text)?null:Parse(RetentionBox,"保留天数"),DailyExtractionTokens=Parse(BudgetBox,"整理预算"),SilenceMs=Parse(SilenceBox,"断句停顿"),HoldMs=Parse(HoldBox,"长按阈值"),MaxHoldSeconds=Parse(MaxHoldBox,"最长按住时间"),Hotkey=HotkeyBox.SelectedIndex switch{1=>"F8",2=>"F9",_=>"RightCtrl"}};
     }
     internal bool SettingsHaveUnsavedChanges()
     {
-        AppSettings Canonical(AppSettings value)=>value with{SchemaVersion=4,PolishPrompt=value.EffectivePolishPrompt.ReplaceLineEndings("\n"),GenerationRequirement=value.GenerationRequirement.Trim().ReplaceLineEndings("\n"),WorkspaceId=value.WorkspaceId.Trim()};
+        if (!settingsFormLoaded && !AppWindow.IsVisible) return false;
+        AppSettings Canonical(AppSettings value)=>value with{SchemaVersion=AppSettings.CurrentSchemaVersion,PolishPrompt=value.EffectivePolishPrompt.ReplaceLineEndings("\n"),GenerationRequirement=value.GenerationRequirement.Trim().ReplaceLineEndings("\n"),WorkspaceId=value.WorkspaceId.Trim()};
         try { return Canonical(ReadSettings())!=Canonical(controller.Settings) || BailianKeyBox.Password.Trim()!=controller.Keys.BailianKey || DeepSeekKeyBox.Password.Trim()!=controller.Keys.DeepSeekKey; }
         catch (ArgumentException) { return true; }
     }
@@ -408,7 +410,7 @@ public partial class MainWindow : Window
     {
         if(closed||shuttingDown||closingPrompt)return;
         if(Dialogs.IsOpen||pickerOpen){StatusText.Text="请先关闭当前对话框。";return;}
-        if(!explicitExit&&controller.Settings.CloseToTray&&tray!=null){Hide();return;}
+        if(!explicitExit&&controller.Settings.CloseToTray&&tray!=null){Hide();_=TryAutoInstallUpdateAsync();return;}
         if(controller.FailedSaveCount>0)OpenManager();
         closingPrompt=true;
         try

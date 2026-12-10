@@ -29,15 +29,18 @@ internal static class ReleaseDeliveryRegression
             }
             return Task.CompletedTask;
         });
-        await test("2.1.6 快速上屏默认启用且设置可持久化",async()=>
+        await test("3.0.0 快速上屏与轻量润色默认关闭且显式开关可持久化",async()=>
         {
-            await using var f=await ControllerFixture.Create();Check(f.App.Settings.PreferFastDelivery);
-            await f.App.SaveSettingsAsync(f.App.Settings with{PreferFastDelivery=false},f.App.Keys);
-            await f.Reopen();Check(!f.App.Settings.PreferFastDelivery);
+            await using var f=await ControllerFixture.Create();Check(!f.App.Settings.PreferFastDelivery&&!f.App.Settings.PolishEnabled);
+            await f.App.SaveSettingsAsync(f.App.Settings with{PreferFastDelivery=true,PolishEnabled=true},f.App.Keys);
+            await f.Reopen();Check(f.App.Settings.PreferFastDelivery&&f.App.Settings.PolishEnabled);
+            await f.App.SaveSettingsAsync(f.App.Settings with{PreferFastDelivery=false,PolishEnabled=false},f.App.Keys);
+            await f.Reopen();Check(!f.App.Settings.PreferFastDelivery&&!f.App.Settings.PolishEnabled);
         });
         await test("2.1.6 回车先到时不请求润色且保留完整尾句",async()=>
         {
             await using var f=await ControllerFixture.Create();
+            await f.App.SaveSettingsAsync(f.App.Settings with{PolishEnabled=true,PreferFastDelivery=true},f.App.Keys);
             string raw="测试一下这次的输入是否准确。看起来没有什么问题。";
             var seed=await f.Seed(raw);await f.App.LoadSessionAsync(seed.Session);
             using var expedite=new CancellationTokenSource();expedite.Cancel();
@@ -48,6 +51,7 @@ internal static class ReleaseDeliveryRegression
         {
             await using var f=await ControllerFixture.Create(async(_,token)=>
             {await Task.Delay(10000,token);return ControllerFixture.Reply("不应采用的迟到结果。");});
+            await f.App.SaveSettingsAsync(f.App.Settings with{PolishEnabled=true,PreferFastDelivery=true},f.App.Keys);
             string raw="测试一下这次的输入是否准确。看起来没有什么问题。";
             var seed=await f.Seed(raw);await f.App.LoadSessionAsync(seed.Session);
             var watch=System.Diagnostics.Stopwatch.StartNew();
@@ -60,7 +64,7 @@ internal static class ReleaseDeliveryRegression
             var started=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             await using var f=await ControllerFixture.Create(async(_,token)=>
             {started.TrySetResult();await Task.Delay(10000,token);return ControllerFixture.Reply("迟到回复。");});
-            await f.App.SaveSettingsAsync(f.App.Settings with{PreferFastDelivery=false},f.App.Keys);
+            await f.App.SaveSettingsAsync(f.App.Settings with{PolishEnabled=true,PreferFastDelivery=false},f.App.Keys);
             var seed=await f.Seed("感觉好像就不太准确。");await f.App.LoadSessionAsync(seed.Session);
             using var expedite=new CancellationTokenSource();
             var running=f.App.FinishCurrentAsync(seed.Session.Id,forDelivery:true,expedite:expedite.Token);
@@ -74,6 +78,7 @@ internal static class ReleaseDeliveryRegression
             var release=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             await using var f=await ControllerFixture.Create(async(_,_)=>
             {entered.TrySetResult();await release.Task;return ControllerFixture.Reply("迟到文本不应生效。");});
+            await f.App.SaveSettingsAsync(f.App.Settings with{PolishEnabled=true,PreferFastDelivery=true},f.App.Keys);
             string raw="完整的第一句。完整的第二句。";
             var seed=await f.Seed(raw);await f.App.LoadSessionAsync(seed.Session);
             var running=f.App.FinishCurrentAsync(seed.Session.Id,forDelivery:true);
@@ -102,7 +107,7 @@ internal static class ReleaseDeliveryRegression
         {
             await using var f=await ControllerFixture.Create(async(_,token)=>
             {await Task.Delay(1050,token);return ControllerFixture.Reply("这个方案我们先试一下。");});
-            await f.App.SaveSettingsAsync(f.App.Settings with{PreferFastDelivery=false},f.App.Keys);
+            await f.App.SaveSettingsAsync(f.App.Settings with{PolishEnabled=true,PreferFastDelivery=false},f.App.Keys);
             var seed=await f.Seed("嗯，这个方案我们先试一下。");await f.App.LoadSessionAsync(seed.Session);
             await f.App.FinishCurrentAsync(seed.Session.Id,forDelivery:true).WaitAsync(TimeSpan.FromSeconds(5));
             Check((await f.App.SnapshotAsync()).Session!.WholePolishState=="Completed","关闭快速模式仍受800毫秒限制");
