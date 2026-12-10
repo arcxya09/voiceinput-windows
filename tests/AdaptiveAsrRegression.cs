@@ -19,12 +19,12 @@ internal static class AdaptiveAsrRegression
     {
         await test("自适应 ASR：轻声、清晰语音和有噪声语音选择小幅阈值",()=>
         {
-            foreach(var (noise,active,kind,threshold,multi) in new[]{(-75d,-48d,"QuietSpeech",(double?)-.1,false),(-60d,-20d,"Clean",(double?)null,false),(-35d,-18d,"Noisy",(double?).1,true)})
+            foreach(var (noise,active,kind,threshold) in new[]{(-75d,-48d,"QuietSpeech",(double?)-.1),(-60d,-20d,"Clean",(double?)null),(-35d,-18d,"Noisy",(double?).1)})
             {
                 var pcm=Recording(noise,active);var original=pcm.ToArray();var value=Analyze(pcm);
                 var tuning=new AudioEnvironmentMemory().Select(true,"mic",value,1000);
                 Check(value.Kind==kind,$"{kind}: {value}");
-                Check(tuning.SpeechNoiseThreshold==threshold && tuning.MultiThreshold==multi,"错误的灵敏度方向或断句策略");
+                Check(tuning.SpeechNoiseThreshold==threshold,"错误的灵敏度方向");
                 Check(pcm.SequenceEqual(original),"分析改写了音频");
                 Check(Math.Abs(value.NoiseDb-noise)<1 && Math.Abs(value.ActiveDb-active)<1,"dBFS 估计偏差");
             }
@@ -65,13 +65,13 @@ internal static class AdaptiveAsrRegression
         await test("自适应 ASR：请求只带官方支持的启动参数，保留用户断句停顿",()=>
         {
             var settings=new AppSettings{SilenceMs=3100};
-            using var doc=JsonDocument.Parse(BailianProtocol.Start("test",settings,[],new(.1,true,"Current","Noisy")));
+            using var doc=JsonDocument.Parse(BailianProtocol.Start("test",settings,[],new(.1,"Current","Noisy")));
             var p=doc.RootElement.GetProperty("payload").GetProperty("parameters");
-            Check(p.GetProperty("speech_noise_threshold").GetDouble()==.1 && p.GetProperty("multi_threshold_mode_enabled").GetBoolean(),"启动参数遗漏");
-            Check(!p.GetProperty("semantic_punctuation_enabled").GetBoolean() && p.GetProperty("max_sentence_silence").GetInt32()==3100,"修改用户断句设置");
-            using var disabled=JsonDocument.Parse(BailianProtocol.Start("test",settings with{AdaptiveAsrEnabled=false},[],new(.1,true)));
+            Check(p.GetProperty("speech_noise_threshold").GetDouble()==.1 && p.GetProperty("intermediate_result_enabled").GetBoolean(),"启动参数遗漏");
+            Check(!p.TryGetProperty("semantic_punctuation_enabled",out _) && !p.TryGetProperty("multi_threshold_mode_enabled",out _) && p.GetProperty("max_sentence_silence").GetInt32()==3100,"包含已废弃的 streaming 参数或修改了用户断句设置");
+            using var disabled=JsonDocument.Parse(BailianProtocol.Start("test",settings with{AdaptiveAsrEnabled=false},[],new(.1)));
             var original=disabled.RootElement.GetProperty("payload").GetProperty("parameters");
-            Check(!original.TryGetProperty("speech_noise_threshold",out _) && !original.GetProperty("multi_threshold_mode_enabled").GetBoolean(),"关闭后仍发送自适应参数");
+            Check(!original.TryGetProperty("speech_noise_threshold",out _) && !original.TryGetProperty("multi_threshold_mode_enabled",out _),"关闭后仍发送自适应参数");
             foreach(double invalid in new[]{double.NaN,double.PositiveInfinity,-1.1,1.1})
             {bool rejected=false;try{BailianProtocol.Start("test",settings,[],new(invalid));}catch(ArgumentOutOfRangeException){rejected=true;}Check(rejected,"无效阈值被发送");}
             return Task.CompletedTask;

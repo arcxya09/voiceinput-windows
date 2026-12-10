@@ -16,13 +16,15 @@ AsrEvent Event(int id,string text,bool final=true)=>new("result-generated","task
 TranscriptEngine Engine(Func<long>? clock=null){var engine=new TranscriptEngine(new(),clock);engine.StartTask("task",[]);return engine;}
 await Test("PTT 默认右 Ctrl，配置范围校验",()=>Sync(()=>{var s=new AppSettings();Assert(s.Hotkey=="RightCtrl"&&s.HoldMs==150&&s.CloseToTray);Throws<ArgumentException>(()=>(s with{HoldMs=20}).Validate());Throws<ArgumentException>(()=>(s with{Hotkey="LeftCtrl"}).Validate());}));
 await Test("业务空间地址固定官方域名",()=>Sync(()=>{var s=new AppSettings{WorkspaceId="test-space"};Assert(s.AsrUri().Host=="test-space.cn-beijing.maas.aliyuncs.com");Throws<ArgumentException>(()=>(s with{WorkspaceId="evil.example/a"}).AsrUri());}));
-await Test("ASR 请求模型、PCM 和热词结构",()=>Sync(()=>{using var d=JsonDocument.Parse(BailianProtocol.Start("task",new(),[new(){Text="核天体物理",Weight=4}]));var p=d.RootElement.GetProperty("payload");Assert(p.GetProperty("model").GetString()=="qwen-audio-3.0-asr-flash-streaming");Assert(p.GetProperty("parameters").GetProperty("sample_rate").GetInt32()==16000);Assert(p.GetProperty("parameters").GetProperty("vocabulary").GetProperty("核天体物理").GetInt32()==4);}));
-await Test("ASR heartbeat 不生成文字且保留累计用量",()=>Sync(()=>{var e=BailianProtocol.Parse(Encoding.UTF8.GetBytes("""{"header":{"event":"result-generated","task_id":"task"},"payload":{"output":{"sentence":{"sentence_id":0,"heartbeat":true}},"usage":{"duration":12.5}}}"""));Assert(e.Heartbeat&&e.Duration==12.5);var x=Engine();Assert(x.Receive(e,true,false,[],false)==null&&x.Segments.Count==0);}));
+await Test("ASR 请求模型、PCM 和热词结构",()=>Sync(()=>{using var d=JsonDocument.Parse(BailianProtocol.Start("task",new(),[new(){Text="核天体物理",Weight=4}]));var p=d.RootElement.GetProperty("payload");Assert(p.GetProperty("model").GetString()=="qwen-audio-3.1-asr-flash-message");var prm=p.GetProperty("parameters");Assert(prm.GetProperty("sample_rate").GetInt32()==16000&&prm.GetProperty("intermediate_result_enabled").GetBoolean()&&!prm.TryGetProperty("semantic_punctuation_enabled",out _)&&!prm.TryGetProperty("multi_threshold_mode_enabled",out _));Assert(prm.GetProperty("vocabulary").GetProperty("核天体物理").GetInt32()==4);}));
+await Test("ASR heartbeat 与 task-finished 保留 3.1 累计 Token 与时长用量",()=>Sync(()=>{var e=BailianProtocol.Parse(Encoding.UTF8.GetBytes("""{"header":{"event":"result-generated","task_id":"task"},"payload":{"output":{"sentence":{"sentence_id":0,"heartbeat":true}},"usage":{"duration":12.5,"input_tokens":84,"output_tokens":4,"total_tokens":88}}}"""));Assert(e.Heartbeat&&e.Duration==12.5&&e.InputTokens==84&&e.OutputTokens==4);var x=Engine();Assert(x.Receive(e,true,false,[],false)==null&&x.Segments.Count==0);var fin=BailianProtocol.Parse(Encoding.UTF8.GetBytes("""{"header":{"event":"task-finished","task_id":"task"},"payload":{"output":{},"usage":{"duration":14,"input_tokens":120,"output_tokens":9,"total_tokens":129}}}"""));Assert(fin.Event=="task-finished"&&fin.Duration==14&&fin.InputTokens==120&&fin.OutputTokens==9);}));
 await Test("ASR 最终事件解码与时间戳",()=>Sync(()=>{var e=BailianProtocol.Parse(Encoding.UTF8.GetBytes("""{"header":{"event":"result-generated","task_id":"task"},"payload":{"output":{"sentence":{"sentence_id":1,"text":"测试。","sentence_end":true,"begin_time":0,"end_time":850}}}}"""));Assert(e.Final&&e.EndMs==850&&e.Text=="测试。");}));
 await Test("官方首个中间结果 usage:null 不得中断识别",()=>Sync(()=>
 {
     var e=BailianProtocol.Parse(Encoding.UTF8.GetBytes("""{"header":{"event":"result-generated","task_id":"task"},"payload":{"output":{"sentence":{"begin_time":0,"end_time":null,"text":"","sentence_begin":true,"sentence_end":false,"sentence_id":1,"words":[]}},"usage":null}}"""));
-    Assert(!e.Final&&e.Duration==null&&e.EndMs==null&&e.Text=="");
+    Assert(!e.Final&&e.Duration==null&&e.InputTokens==null&&e.OutputTokens==null&&e.EndMs==null&&e.Text=="");
+    var omitted=BailianProtocol.Parse(Encoding.UTF8.GetBytes("""{"header":{"event":"result-generated","task_id":"task"},"payload":{"output":{"sentence":{"begin_time":0,"sentence_begin":true,"sentence_id":1}}}}"""));
+    Assert(!omitted.Final&&omitted.Text=="");
     var x=Engine();x.Receive(e,false,false,[],false);x.Receive(Event(1,"正常尾句。"),false,false,[],false);
     Assert(TranscriptText.Render(x.Segments)=="正常尾句。");
 }));
@@ -99,10 +101,10 @@ await Test("兼容文档词库 JSON 的禁用和保护开关",()=>Sync(()=>{var 
 await Test("缺失 Token 字段保持用量未知，不按免费结算",async()=>{using var client=new DeepSeekClient(new FakeHandler(_=>new(HttpStatusCode.OK){Content=new StringContent("""{"choices":[{"finish_reason":"stop","message":{"content":"正文"}}],"usage":{}}""")}));UsageData? usage=null;client.Used+=u=>usage=u;Assert(await client.CallAsync("s",new{},false,32,"term_extraction","TEST",1000,CancellationToken.None)=="正文");Assert(usage is{Unknown:true});});
 await Test("ASR 可选用量和时间戳的空值、缺失及异常类型隔离",()=>Sync(()=>
 {
-    foreach(string usage in new[]{"null","{}","[]","0","{\"duration\":null}","{\"duration\":\"unknown\"}","{\"duration\":-1}"})
+    foreach(string usage in new[]{"null","{}","[]","0","{\"duration\":null}","{\"duration\":\"unknown\"}","{\"duration\":-1,\"input_tokens\":-5,\"output_tokens\":\"bad\"}"})
     {
         string json="""{"header":{"event":"result-generated","task_id":"task"},"payload":{"output":{"sentence":{"sentence_id":1,"text":"中间","sentence_end":false,"begin_time":null,"end_time":null}},"usage":USAGE}}""".Replace("USAGE",usage);
-        var e=BailianProtocol.Parse(Encoding.UTF8.GetBytes(json));Assert(e.Duration==null&&e.EndMs==null&&e.BeginMs==0);
+        var e=BailianProtocol.Parse(Encoding.UTF8.GetBytes(json));Assert(e.Duration==null&&e.InputTokens==null&&e.OutputTokens==null&&e.EndMs==null&&e.BeginMs==0);
     }
 }));
 await Test("PCM 8/16/24/32 位符号、静音和满幅转换",()=>Sync(()=>
@@ -312,7 +314,7 @@ await Test("Max 参数只用于生成，思考输出计入用量且不显示",as
 await Test("长语音默认十分钟与较长断句，范围接受三十分钟",()=>Sync(()=>
 {
     var settings=new AppSettings();Assert(settings.MaxHoldSeconds==600&&settings.SilenceMs==2500);(settings with{MaxHoldSeconds=1800,SilenceMs=6000}).Validate();Throws<ArgumentException>(()=>(settings with{MaxHoldSeconds=1801}).Validate());
-    using var doc=JsonDocument.Parse(BailianProtocol.Start("t",settings,[]));var p=doc.RootElement.GetProperty("payload").GetProperty("parameters");Assert(!p.GetProperty("multi_threshold_mode_enabled").GetBoolean()&&p.GetProperty("max_sentence_silence").GetInt32()==2500&&p.GetProperty("heartbeat").GetBoolean());
+    using var doc=JsonDocument.Parse(BailianProtocol.Start("t",settings,[]));var p=doc.RootElement.GetProperty("payload").GetProperty("parameters");Assert(p.GetProperty("intermediate_result_enabled").GetBoolean()&&!p.TryGetProperty("multi_threshold_mode_enabled",out _)&&p.GetProperty("max_sentence_silence").GetInt32()==2500&&p.GetProperty("heartbeat").GetBoolean());
 }));
 await Test("升级旧默认录音时限，保留用户自定义时限与提示词",()=>Sync(()=>
 {

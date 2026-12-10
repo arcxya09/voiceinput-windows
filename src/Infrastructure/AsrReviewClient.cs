@@ -4,11 +4,11 @@ using RealtimeTranscription.Core;
 
 namespace RealtimeTranscription.Infrastructure;
 
-public sealed record AsrReviewResult(string Text, double? Duration);
+public sealed record AsrReviewResult(string Text, double? Duration, long? InputTokens = null, long? OutputTokens = null);
 
 public sealed class AsrReviewClient : IDisposable
 {
-    public const string Model = "qwen-audio-3.0-asr-flash";
+    public const string Model = "qwen-audio-3.1-asr-flash";
     private readonly HttpClient http;
     public AsrReviewClient(HttpMessageHandler? handler = null)
     {
@@ -52,9 +52,8 @@ public sealed class AsrReviewClient : IDisposable
             // output.text is the complete accumulated transcript; sentence.text can
             // contain only the last sentence and must never be used as a fallback.
             string text = root.GetProperty("output").GetProperty("text").GetString() ?? "";
-            double? duration = root.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object
-                && usage.TryGetProperty("duration", out var d) && d.ValueKind == JsonValueKind.Number && d.TryGetDouble(out double seconds) && double.IsFinite(seconds) && seconds >= 0 ? seconds : null;
-            return new(text.Trim(), duration);
+            BailianProtocol.ReadUsage(root, out double? duration, out long? inputTokens, out long? outputTokens);
+            return new(text.Trim(), duration, inputTokens, outputTokens);
         }
         finally { Array.Clear(body); }
     }

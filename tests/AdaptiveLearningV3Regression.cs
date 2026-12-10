@@ -687,9 +687,9 @@ internal static class AdaptiveLearningV3Regression
         });
 
         // =====================================================================
-        // PHASE 4: Pre-release 3.0.0-alpha.1 Version & Update Channel Isolation
+        // PHASE 4: Pre-release 3.0.0-alpha.2 Version & Update Channel Isolation
         // =====================================================================
-        await test("v3.0 Phase 4: 3.0.0-alpha.1预发布版本号展示、正式版隔离保护与3.0.0正式版平滑升级路径", () =>
+        await test("v3.0 Phase 4: 3.0.0-alpha.2预发布版本号展示、正式版隔离保护与3.0.0正式版平滑升级路径", () =>
         {
             Check(!AppController.DisplayVersion.Contains('+')
                 && System.Text.RegularExpressions.Regex.IsMatch(AppController.DisplayVersion, @"^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$"),
@@ -710,18 +710,18 @@ internal static class AdaptiveLearningV3Regression
                 }
             });
 
-            // 1. Stable 2.8.1 users MUST NOT receive 3.0.0-alpha.1 pre-release updates.
-            Check(GitHubUpdates.ParseRelease(ReleaseJson("v3.0.0-alpha.1", prerelease: true), new Version(2, 8, 1), currentIsPrerelease: false) == null,
-                "正式版 2.8.1 不应收到 3.0.0-alpha.1 预发布推送");
+            // 1. Stable 2.8.1 users MUST NOT receive 3.0.0-alpha.2 pre-release updates.
+            Check(GitHubUpdates.ParseRelease(ReleaseJson("v3.0.0-alpha.2", prerelease: true), new Version(2, 8, 1), currentIsPrerelease: false) == null,
+                "正式版 2.8.1 不应收到 3.0.0-alpha.2 预发布推送");
 
-            // 2. 3.0.0-alpha.1 users MUST upgrade cleanly when stable v3.0.0 is published!
+            // 2. 3.0.0-alpha.2 users MUST upgrade cleanly when stable v3.0.0 is published!
             var upgradeToStable = GitHubUpdates.ParseRelease(ReleaseJson("v3.0.0", prerelease: false), new Version(3, 0, 0), currentIsPrerelease: true);
             Check(upgradeToStable != null && upgradeToStable.Version == new Version(3, 0, 0),
-                "3.0.0-alpha.1 预发布用户应能自动升级到 v3.0.0 正式版");
+                "3.0.0-alpha.2 预发布用户应能自动升级到 v3.0.0 正式版");
 
-            // 3. 3.0.0-alpha.1 users MUST NOT downgrade to older stable v2.8.1 (`Latest` while alpha is in testing).
+            // 3. 3.0.0-alpha.2 users MUST NOT downgrade to older stable v2.8.1 (`Latest` while alpha is in testing).
             Check(GitHubUpdates.ParseRelease(ReleaseJson("v2.8.1", prerelease: false), new Version(3, 0, 0), currentIsPrerelease: true) == null,
-                "3.0.0-alpha.1 不应向旧正式版 v2.8.1 降级");
+                "3.0.0-alpha.2 不应向旧正式版 v2.8.1 降级");
 
             // 4. Stable 3.0.0 users (`currentIsPrerelease: false`) do not re-install stable v3.0.0.
             Check(GitHubUpdates.ParseRelease(ReleaseJson("v3.0.0", prerelease: false), new Version(3, 0, 0), currentIsPrerelease: false) == null,
