@@ -12,7 +12,7 @@ public record DeliveryResult(string State,string Message,int Accepted=0)
     public string Diagnostic { get; init; } = "";
     public uint? ClipboardSequence { get; init; }
 }
-public record PhysicalSignal(string Kind,int Key=0,long At=0,NativeTarget? Target=null,long ActivityVersion=0,long CancellationVersion=0,string InputCategory="Other");
+public record PhysicalSignal(string Kind,int Key=0,long At=0,NativeTarget? Target=null,long ActivityVersion=0,long CancellationVersion=0,string InputCategory="Other",bool CtrlHeld=false);
 public record TargetCapture(InputTarget? Target,string Code,string Message);
 
 internal static class Win32
@@ -55,6 +55,7 @@ internal static class Win32
     [DllImport("user32.dll")]public static extern IntPtr GetKeyboardLayout(uint thread);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)]public static extern int GetClassName(IntPtr hwnd,System.Text.StringBuilder name,int count);
     [DllImport("user32.dll",EntryPoint="GetWindowLongPtrW")]public static extern IntPtr GetWindowLongPtr(IntPtr hwnd,int index);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]public static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint message,IntPtr w,System.Text.StringBuilder l,uint flags,uint timeout,out IntPtr result);
     [DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]public static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint message,IntPtr w,string l,uint flags,uint timeout,out IntPtr result);
     [DllImport("user32.dll",SetLastError=true)]public static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint message,IntPtr w,IntPtr l,uint flags,uint timeout,out IntPtr result);
     public const uint AbortIfHung=0x2;
@@ -143,6 +144,47 @@ internal static class Win32
     // Native styles of a standard edit control are authoritative even when its
     // accessibility provider cannot be queried.
     public static bool EditIsReadOnly(IntPtr hwnd) => (GetWindowLongPtr(hwnd, -16).ToInt64() & 0x800) != 0;
+    public static bool EditIsPassword(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return false;
+        if ((GetWindowLongPtr(hwnd, -16).ToInt64() & 0x20) != 0) return true; // ES_PASSWORD
+        if (IsStandardEdit(ClassName(hwnd))
+            && SendMessageTimeout(hwnd, 0x00D2 /* EM_GETPASSWORDCHAR */, IntPtr.Zero, IntPtr.Zero, AbortIfHung, 40, out var pw) != IntPtr.Zero
+            && pw != IntPtr.Zero)
+            return true;
+        return false;
+    }
+    public static string? ReadStandardEditAnchor(IntPtr hwnd, int maxChars = PostDeliveryLearning.MaxAnchorReadChars)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindow(hwnd) || EditIsPassword(hwnd)) return null;
+        if (SendMessageTimeout(hwnd, 0x000E /* WM_GETTEXTLENGTH */, IntPtr.Zero, IntPtr.Zero, AbortIfHung, 50, out var lenPtr) == IntPtr.Zero)
+            return null;
+        long totalLen = lenPtr.ToInt64();
+        if (totalLen <= 0) return null;
+        if (totalLen <= maxChars * 2)
+        {
+            var sb = new System.Text.StringBuilder((int)totalLen + 2);
+            if (SendMessageTimeout(hwnd, 0x000D /* WM_GETTEXT */, new IntPtr(sb.Capacity), sb, AbortIfHung, 60, out var copied) == IntPtr.Zero || copied.ToInt64() <= 0)
+                return null;
+            string value = sb.ToString();
+            return value.Length <= maxChars ? value : value[^maxChars..];
+        }
+        // Large edit buffer: read only the active caret line via EM_LINEFROMCHAR + EM_GETLINE.
+        if (SendMessageTimeout(hwnd, 0x00C9 /* EM_LINEFROMCHAR */, new IntPtr(-1), IntPtr.Zero, AbortIfHung, 40, out var lineIdx) == IntPtr.Zero || lineIdx.ToInt64() < 0)
+            return null;
+        if (SendMessageTimeout(hwnd, 0x00BB /* EM_LINEINDEX */, lineIdx, IntPtr.Zero, AbortIfHung, 40, out var charIdx) == IntPtr.Zero || charIdx.ToInt64() < 0)
+            return null;
+        if (SendMessageTimeout(hwnd, 0x00C1 /* EM_LINELENGTH */, charIdx, IntPtr.Zero, AbortIfHung, 40, out var lineLenPtr) == IntPtr.Zero)
+            return null;
+        int lineLen = (int)Math.Clamp(lineLenPtr.ToInt64(), 0, maxChars);
+        if (lineLen <= 0) return null;
+        var lineBuffer = new System.Text.StringBuilder(maxChars + 4);
+        lineBuffer.Append((char)Math.Min(maxChars, lineLen + 1));
+        if (SendMessageTimeout(hwnd, 0x00C4 /* EM_GETLINE */, lineIdx, lineBuffer, AbortIfHung, 60, out var gotLine) == IntPtr.Zero || gotLine.ToInt64() <= 0)
+            return null;
+        int count = (int)Math.Min(gotLine.ToInt64(), lineBuffer.Length);
+        return lineBuffer.ToString(0, count);
+    }
     // Chinese, Japanese and Korean layouts route keystrokes through an IME.
     public static bool ImeLayout(uint thread)=>(GetKeyboardLayout(thread).ToInt64()&0x3ff) is 0x04 or 0x11 or 0x12;
     public static int? ImeControl(IntPtr ime,int command,int value)
@@ -179,7 +221,8 @@ public sealed class PhysicalHook : IDisposable
         thread=new Thread(Run){IsBackground=true,Name="Voice input physical key hook"};thread.Start();
     }
     public void Configure(string key){int next=key=="F8"?0x77:key=="F9"?0x78:0xA3;if(held||Win32.Down(Trigger)||Win32.Down(next))throw new InvalidOperationException("请松开说话键后再修改设置。");held=false;Volatile.Write(ref trigger,next);}
-    public void Enable(bool value){enabled=value;if(!value)signal(new("cancel",At:Environment.TickCount64));}
+    public void Enable(bool value){enabled=value;if(!value){held=false;signal(new("cancel",At:Environment.TickCount64));}}
+    public void ResetHeld()=>held=false;
     private void Run()
     {
         threadId=Win32.GetCurrentThreadId();Win32.PeekMessage(out _,IntPtr.Zero,0,0,0);
@@ -213,7 +256,11 @@ public sealed class PhysicalHook : IDisposable
                     if(down&&!held){held=true;if(enabled)signal(new("down",vk,Environment.TickCount64,Win32.Current(allowMissingFocus:true)));}
                     if(up&&held){held=false;signal(new("up",vk,Environment.TickCount64));}
                 }
-                else if(down)signal(new(vk==27?"escape":"activity",vk,Environment.TickCount64,InputCategory:"Keyboard"));
+                else if(down)
+                {
+                    bool ctrlHeld=Win32.Down(0x11)||Win32.Down(0xA2)||Win32.Down(0xA3);
+                    signal(new(vk==27?"escape":"activity",vk,Environment.TickCount64,InputCategory:"Keyboard",CtrlHeld:ctrlHeld));
+                }
             }
         }
         return Win32.CallNextHookEx(keyHook,code,w,l);
@@ -235,19 +282,49 @@ public static class TextDelivery
     public static async Task InitializeAsync()
     { _ = await queries.RunAsync(JsonSerializer.Serialize(new UiaRequest("Ping")),TimeSpan.FromSeconds(5)); }
     // A hung accessibility provider cannot take the independent copy fallback down
-    // with it. The clipboard worker starts lazily, only on the first copy.
+    // with it. The clipboard and anchor workers start lazily on first use.
     private static readonly IsolatedInputQuery clipboardWorker = new(() => new UiaProcess());
+    private static readonly IsolatedInputQuery anchorWorker = new(() => new UiaProcess());
     public static async ValueTask ShutdownAsync()
     {
-        await Task.WhenAll(queries.DisposeAsync().AsTask(), clipboardWorker.DisposeAsync().AsTask());
+        await Task.WhenAll(queries.DisposeAsync().AsTask(), clipboardWorker.DisposeAsync().AsTask(), anchorWorker.DisposeAsync().AsTask());
     }
     private static async Task<UiaResponse?> Query(UiaRequest request,CancellationToken token,int timeoutMs=1200)
     {
-        var worker = request.Operation is "Copy" or "CopyManual" or "PrepareNativePaste" ? clipboardWorker : queries;
+        var worker = request.Operation is "Copy" or "CopyManual" or "PrepareNativePaste"
+            ? clipboardWorker
+            : request.Operation == "ReadAnchor"
+                ? anchorWorker
+                : queries;
         var reply = await worker.RunAsync(JsonSerializer.Serialize(request), TimeSpan.FromMilliseconds(timeoutMs), token);
         if(reply==null)return null;
         try{return JsonSerializer.Deserialize<UiaResponse>(reply.Value);}
         catch{return null;}
+    }
+
+    /// <summary>
+    /// Unprivileged, bounded (&lt;= 150 ms, &lt;= 256 chars), password-blocked post-delivery anchor readback.
+    /// Silently returns null on elevated windows, password fields, self-drawn controls, or timeout.
+    /// </summary>
+    public static async Task<string?> ReadAnchorAsync(NativeTarget target, CancellationToken token)
+    {
+        try
+        {
+            if (target.Window == IntPtr.Zero || !Win32.IsWindow(target.Window)) return null;
+            if (InputIntegrity.Refusal(target) != null) return null;
+            if (target.Focus != IntPtr.Zero)
+            {
+                if (!Win32.IsWindow(target.Focus) || Win32.EditIsPassword(target.Focus)) return null;
+                if (Win32.IsStandardEdit(Win32.ClassName(target.Focus)))
+                    return await Task.Run(() => Win32.ReadStandardEditAnchor(target.Focus), token);
+            }
+            var response = await Query(
+                new("ReadAnchor", target.Window.ToInt64(), target.Focus.ToInt64(), target.Thread, target.Process),
+                token,
+                timeoutMs: 150);
+            return response is { Code: "Ready", Text.Length: > 0 } ? response.Text : null;
+        }
+        catch { return null; }
     }
     // Targets contain only a window snapshot; no accessibility object is retained.
     public static Task ReleaseAsync(InputTarget target) => Task.CompletedTask;

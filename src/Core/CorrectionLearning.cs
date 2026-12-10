@@ -41,8 +41,9 @@ public record CorrectionApproval(string Text, string Original, string Category, 
 public static class CorrectionRules
 {
     private record Hunk(int OldStart,int OldEnd,int NewStart,int NewEnd);
-    private static readonly string[] Boundaries = ["我们","你们","他们","这个","那个","请将","请把","需要","可以","应该","进行","采用","使用","安排","开展","研究","讨论","关于","计划","希望","准备","明天","今天","昨天","请","的","了","是","在","和","与","把","将","用","做"];
+    private static readonly string[] Boundaries = ["我们","你们","他们","这个","那个","请将","请把","需要","可以","应该","进行","采用","使用","安排","开展","研究","讨论","关于","计划","希望","准备","明天","今天","昨天","测量","计算","检查","调整","分析","记录","测试","通过","根据","以及","或者","其中","设置","修改","确认","输入","输出","请","的","了","是","在","和","与","把","将","用","做"];
     private static readonly HashSet<string> Ordinary = ["今天","明天","昨天","这里","那里","这个","那个","这样","那样","我们","你们","他们","然后","就是","其实","嗯","呃"];
+    private const string PureInsertionParticles = "的了是在和与把将用做请嗯呃啊哦呢吧吗地得着过";
     private static string Join(Rune[] runes,int start,int end)=>string.Concat(runes.Skip(start).Take(end-start).Select(r=>r.ToString()));
     private static bool Latin(Rune r)=>r.Value is >= 'A' and <= 'Z' or >= 'a' and <= 'z';
     private static bool Word(Rune r)=>Rune.IsLetterOrDigit(r)||r.Value is '-' or '_' or '+' or '#';
@@ -161,13 +162,26 @@ public static class CorrectionRules
         foreach(var h in hunks)
         {
             string oldChange=Join(a,h.OldStart,h.OldEnd),newChange=Join(b,h.NewStart,h.NewEnd);
-            if(!HasLetter(oldChange+newChange))continue;
-            if((oldChange+newChange).Any(c=>"不没无未非否".Contains(c)))continue;
+            bool connectorEdit=!HasLetter(oldChange+newChange)
+                &&(oldChange+newChange).Length>0
+                &&(oldChange+newChange).All(c=>c is '-' or '_' or '+' or '#')
+                &&((h.NewStart>0&&LatinWord(b[h.NewStart-1]))||(h.NewEnd<b.Length&&LatinWord(b[h.NewEnd]))
+                    ||(h.OldStart>0&&LatinWord(a[h.OldStart-1]))||(h.OldEnd<a.Length&&LatinWord(a[h.OldEnd])));
+            if(!HasLetter(oldChange+newChange)&&!connectorEdit)continue;
             var oldNumbers=oldChange.EnumerateRunes().Where(Rune.IsDigit);
             if(!oldNumbers.SequenceEqual(newChange.EnumerateRunes().Where(Rune.IsDigit)))continue;
-            bool latin=(oldChange+newChange).EnumerateRunes().Any(Latin);
-            // Pure Chinese insertion/deletion generally changes wording, rather than fixing a term.
-            if(!latin&&(h.OldStart==h.OldEnd||h.NewStart==h.NewEnd))continue;
+            bool adjacentLatin=(h.NewStart>0&&Latin(b[h.NewStart-1])&&(newChange.Length==0||newChange.EnumerateRunes().All(LatinWord)))
+                ||(h.NewEnd<b.Length&&Latin(b[h.NewEnd])&&(newChange.Length==0||newChange.EnumerateRunes().All(LatinWord)));
+            bool latin=(oldChange+newChange).EnumerateRunes().Any(Latin)||connectorEdit||adjacentLatin;
+            bool pureSingleEdit=!latin&&(h.OldStart==h.OldEnd||h.NewStart==h.NewEnd);
+            if(pureSingleEdit)
+            {
+                // Permit 1-character missing/doubled proper-noun fixes (2–6 runes total),
+                // while skipping general Chinese wording insertions/deletions and particles.
+                int editLen=Math.Max(h.OldEnd-h.OldStart,h.NewEnd-h.NewStart);
+                string delta=h.OldStart==h.OldEnd?newChange:oldChange;
+                if(editLen!=1||delta.Any(c=>PureInsertionParticles.Contains(c)||!char.IsLetter(c)))continue;
+            }
             int left=0,right=0;
             while(h.OldStart-left>0&&h.NewStart-left>0&&a[h.OldStart-left-1]==b[h.NewStart-left-1]
                 &&(latin?LatinWord(b[h.NewStart-left-1]):Word(b[h.NewStart-left-1]))&&left<32)left++;
@@ -182,7 +196,19 @@ public static class CorrectionRules
                 string suffix=Join(b,h.NewEnd,h.NewEnd+right);int end=suffix.Length;
                 foreach(string word in Boundaries){int pos=suffix.IndexOf(word,StringComparison.Ordinal);if(pos>=0)end=Math.Min(end,pos);}
                 right=JsonCodec.Count(suffix[..end]);
-                if(left+right+Math.Max(h.OldEnd-h.OldStart,h.NewEnd-h.NewStart)>16)continue;
+                int changeSpan=Math.Max(h.OldEnd-h.OldStart,h.NewEnd-h.NewStart);
+                if(pureSingleEdit)
+                {
+                    if(left+right+changeSpan>6){left=Math.Min(left,2);right=Math.Min(right,2);}
+                    if(left+right==0||left+right+changeSpan>6)continue;
+                }
+                else if(left+right+changeSpan>16)
+                {
+                    if(changeSpan>12)continue;
+                    int budget=Math.Max(2,12-changeSpan);
+                    left=Math.Min(left,budget/2);
+                    right=Math.Min(right,budget-left);
+                }
             }
             string original=Join(a,h.OldStart-left,h.OldEnd+right).Trim(),corrected=Join(b,h.NewStart-left,h.NewEnd+right).Trim();
             // Numerical corrections and changed logical/quantity relations are edits to the

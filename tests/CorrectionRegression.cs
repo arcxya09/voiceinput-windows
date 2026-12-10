@@ -65,7 +65,7 @@ static class CorrectionRegression
         await test("纠错确认后进入真实热词和润色保护，确认前不生效",async()=>
         {
             await using var f=await ControllerFixture.Create();var c=await Candidate(f);Check(Lexicon.Select(f.App.Terms,"default").Count==0);
-            await f.App.ConfirmCorrectionAsync(c,Approval(c));var term=f.App.Terms.Single();Check(term.Text=="人才盘点"&&term.Origin=="CorrectionLearning"&&term.Alias=="人材盘点"&&term.Weight==4&&term.Pinned&&term.Protect);
+            await f.App.ConfirmCorrectionAsync(c,Approval(c));var term=f.App.Terms.Single();Check(term.Text=="人才盘点"&&term.Origin=="CorrectionLearning"&&term.Alias=="人材盘点"&&term.Weight==4&&!term.Pinned&&term.Protect);
             using var frame=JsonDocument.Parse(BailianProtocol.Start("task",f.App.Settings,Lexicon.Select(f.App.Terms,"default")));Check(frame.RootElement.GetProperty("payload").GetProperty("parameters").GetProperty("vocabulary").GetProperty("人才盘点").GetInt32()==4);
             Check(Lexicon.Matches("安排人才盘点。",f.App.Terms,"default").Single()==term.Text&&f.Calls==0);
         });

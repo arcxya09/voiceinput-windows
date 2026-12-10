@@ -50,10 +50,26 @@ public sealed partial class AppController : IAsyncDisposable
     }
     private CaptureAttempt? captureAttempt;
     private readonly AudioEnvironmentMemory audioEnvironmentMemory = new();
+    internal static string DisplayVersion
+    {
+        get
+        {
+            string? info = System.Reflection.CustomAttributeExtensions
+                .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(typeof(AppController).Assembly)
+                ?.InformationalVersion;
+            if (!string.IsNullOrWhiteSpace(info))
+            {
+                int plus = info.IndexOf('+');
+                string clean = (plus >= 0 ? info[..plus] : info).Trim();
+                if (clean.Length > 0) return clean;
+            }
+            return typeof(AppController).Assembly.GetName().Version?.ToString(3) ?? "3.0.0";
+        }
+    }
     public string Diagnostic {get{lock(diagnosticSync)return diagnostic+(captureAttempt is {} attempt?"\n"+attempt.Timing:"");}}
     private void SetDiagnostic(string stage,Exception? error=null,string? detail=null)
     {
-        lock(diagnosticSync)diagnostic=$"VoiceInput {typeof(AppController).Assembly.GetName().Version?.ToString(3)}\n时间：{DateTimeOffset.Now:O}\n阶段：{stage}（{StageLabel(stage)}）\n{detail??audio?.FormatDescription??"音频格式尚未读取"}\n{ExceptionMetadata(error)}";
+        lock(diagnosticSync)diagnostic=$"VoiceInput {DisplayVersion}\n时间：{DateTimeOffset.Now:O}\n阶段：{stage}（{StageLabel(stage)}）\n{detail??audio?.FormatDescription??"音频格式尚未读取"}\n{ExceptionMetadata(error)}";
         LogDiagnostic(stage,error);
     }
     private void FailCapture(string text)
@@ -174,6 +190,11 @@ public sealed partial class AppController : IAsyncDisposable
         var options=Settings;
         try{await Repository.SaveSegmentAsync(session,s,options.SaveMemory&&options.AllowLearning&&options.LearnCorrections,options.SaveMemory&&options.AllowLearning&&options.DynamicLexicon);}
         catch(Exception e){ok=false;LogEvent("PersistenceFailed",e,session.Id,("Operation","SaveSegment"),("Sequence",s.SentenceId),("Revision",s.Revision));}
+        if(ok)
+        {
+            if(s.EditRevision>0)await ReloadTerms();
+            else if(s.AsrState==AsrState.Confirmed)Volatile.Write(ref lexiconDirty,1);
+        }
         await OnActor(()=>
         {
             if(IsForgotten(session))return;
@@ -187,7 +208,6 @@ public sealed partial class AppController : IAsyncDisposable
             Notify();
             if(Repository.Queued>=900||failedWrites.Count>=1000||failedWrites.Values.Sum(x=>Encoding.UTF8.GetByteCount(x.RawText+x.FinalText))>=4*1024*1024)_=StopAsync(true);
         });
-        if(ok&&(s.EditRevision>0||s.AsrState==AsrState.Confirmed))await ReloadTerms();
         return ok;
     }
     public async Task InitializeAsync()
@@ -214,9 +234,26 @@ public sealed partial class AppController : IAsyncDisposable
         long request=Interlocked.Increment(ref termReloadSequence);
         try
         {
-            string project=Settings.ProjectId;var t=await Repository.TermsAsync(project);var s=await Repository.SuppressedAsync(project);var mappings=await Repository.ActiveCorrectionTermsAsync(project);var profile=await Repository.DomainProfileAsync(project);
-            await OnActor(()=>{if(!MemoryAvailable||Settings.ProjectId!=project||request<appliedTermReload)return;appliedTermReload=request;terms=t;suppressed=s;approvedCorrections=mappings;domainProfile=ProfileMatchesCurrentEdits(profile)?profile:null;TermsUpdated?.Invoke();CorrectionsUpdated?.Invoke();});
+            Volatile.Write(ref lexiconDirty, 0);
+            string project=Settings.ProjectId;
+            var bundle=await Repository.LoadLexiconBundleAsync(project);
+            var snapshotSettings=await OnActor(()=>Settings);
+            var validProfile=await OnActor(()=>ProfileMatchesCurrentEdits(bundle.DomainProfile)?bundle.DomainProfile:null);
+            var compiled=CompiledLexicon.Compile(project,bundle.Terms,bundle.Suppressed,bundle.ActiveCorrections,validProfile,bundle.HabitProfile,snapshotSettings,true);
+            await OnActor(()=>
+            {
+                if(!MemoryAvailable||Settings.ProjectId!=project||request<appliedTermReload)return;
+                appliedTermReload=request;
+                terms=bundle.Terms;
+                suppressed=bundle.Suppressed;
+                approvedCorrections=bundle.ActiveCorrections;
+                domainProfile=validProfile;
+                lexiconSnapshot=compiled;
+                TermsUpdated?.Invoke();
+                CorrectionsUpdated?.Invoke();
+            });
         }
+        catch(Exception e) when(IsTransientDatabaseBusy(e)){Volatile.Write(ref lexiconDirty,1);LogEvent("ReloadTermsBusy",e);}
         catch(Exception e){await DisableMemoryAsync(e);}
     }
     public async Task SaveSettingsAsync(AppSettings options,Credentials keys)
@@ -249,6 +286,7 @@ public sealed partial class AppController : IAsyncDisposable
     public async Task<bool> StartAsync(long pressedAt, CancellationToken cancelled, Task<bool> targetReady, string turnId)
     {
         captureReleased=false;
+        Interlocked.Exchange(ref lastTurnActivityAt, Environment.TickCount64);
         await captureGate.WaitAsync(cancelled);
         Task<IReadOnlyList<TermData>>? preparation=null;
         string startStage="Configuration";
@@ -302,6 +340,7 @@ public sealed partial class AppController : IAsyncDisposable
             startup.Token.ThrowIfCancellationRequested();
             if(!await targetReady.WaitAsync(startup.Token))throw new InvalidOperationException("无法确认可编辑的输入位置，未上传语音。");
             Stage("ConnectingRecognition");
+            long turnWindow=Volatile.Read(ref activeTurnWindow);
             await client.StartPreparedAsync(turnSettings,Keys.BailianKey,preparation,startupToken,()=>
             {
                 var environment=attempt.EnvironmentAnalysis.Snapshot;
@@ -311,7 +350,8 @@ public sealed partial class AppController : IAsyncDisposable
                     ("ObservedMs",environment.DurationMs),("NoiseDbFS",environment.NoiseDb),("ActiveDbFS",environment.ActiveDb),
                     ("ContrastDb",environment.ContrastDb),("ClippedFraction",environment.ClippedFraction)]);
                 return tuning;
-            });
+            },
+            selected=>turnSettings.AsrContext?CompiledLexicon.BuildAsrContext(selected,lexiconSnapshot.DomainProfile,GetSameWindowPreviousContext(turnWindow)):null);
             Interlocked.Exchange(ref attempt.AsrReadyAt,Environment.TickCount64);
             LogEvent("RecognitionReady",turnId:attempt.Id,fields:[("ElapsedMs",Math.Max(0,attempt.AsrReadyAt-attempt.PressedAt))]);
             SetDiagnostic("Recognizing");
@@ -354,7 +394,7 @@ public sealed partial class AppController : IAsyncDisposable
     }
     private async Task<IReadOnlyList<TermData>> PrepareRecognitionAsync(BailianClient client,string turnId,CancellationToken token)
     {
-        await RefreshMemoryBeforeRecognitionAsync().WaitAsync(token);
+        await EnsureSnapshotReadyForStartAsync(token);
         return await OnActor(()=>
         {
             token.ThrowIfCancellationRequested();
@@ -555,17 +595,24 @@ public sealed partial class AppController : IAsyncDisposable
     }
     public async Task FinishCurrentAsync(string? turnId=null,bool allowPolish=true,CancellationToken token=default,bool forDelivery=false,CancellationToken expedite=default)
     {
+        Interlocked.Exchange(ref lastTurnActivityAt, Environment.TickCount64);
         turnId ??= (await SnapshotAsync()).Session?.Id;
         if(turnId!=null)await ReviewCurrentAsync(turnId,allowPolish,token,expedite);
         long processingAt=Environment.TickCount64;
+        string prevContext=Settings.PreviousContext?GetSameWindowPreviousContext(Volatile.Read(ref activeTurnWindow)):"";
         var prepared=await OnActor(()=>
         {
             if(engine==null||(turnId!=null&&engine.Session.Id!=turnId)||state is CaptureState.Connecting or CaptureState.Recording or CaptureState.Draining)return (Source:(TranscriptEngine?)null,Work:(WholePolishWork?)null,Key:"",Prompt:"");
             engine.FinishAll();
-            if(allowPolish&&!token.IsCancellationRequested&&Settings.UseLexicon)engine.ApplyConfirmedCorrections(approvedCorrections);
-            var protectedTerms=Settings.UseLexicon?Lexicon.Matches(TranscriptText.Render(engine.Segments),terms,engine.Session.ProjectId):[];
+            var snap=lexiconSnapshot;
+            bool useSnap=snap.ProjectId==engine.Session.ProjectId&&snap.CompiledAt!=DateTimeOffset.MinValue;
+            if(allowPolish&&!token.IsCancellationRequested&&Settings.UseLexicon)
+                engine.ApplyConfirmedCorrections(approvedCorrections,useSnap?snap.Matcher:null);
+            string currentBody=TranscriptText.Render(engine.Segments);
+            var protectedTerms=!Settings.UseLexicon?[]:useSnap?snap.Matcher.MatchProtectedTerms(currentBody):Lexicon.Matches(currentBody,terms,engine.Session.ProjectId);
             engine.UpdateSession(engine.Session with{ProtectedTermCount=protectedTerms.Length,Revision=engine.Session.Revision+1});
-            var work=engine.Segments.Count==0?null:engine.BeginWholePolish(allowPolish&&!token.IsCancellationRequested&&!expedite.IsCancellationRequested&&Settings.PolishEnabled&&!polishCircuit&&Keys.DeepSeekKey.Length>0,protectedTerms,Settings.SmartPunctuationEnabled);
+            var habit=Settings.AdaptiveLearningEnabled&&useSnap?snap.HabitProfile:null;
+            var work=engine.Segments.Count==0?null:engine.BeginWholePolish(allowPolish&&!token.IsCancellationRequested&&!expedite.IsCancellationRequested&&Settings.PolishEnabled&&!polishCircuit&&Keys.DeepSeekKey.Length>0,protectedTerms,Settings.SmartPunctuationEnabled,prevContext,habit);
             if(work!=null){Interlocked.Increment(ref activePolish);Status("正在统一润色本次完整输入…");}else Notify();
             return (Source:(TranscriptEngine?)engine,Work:work,Key:Keys.DeepSeekKey,Prompt:Settings.EffectivePolishPrompt);
         });
@@ -619,8 +666,11 @@ public sealed partial class AppController : IAsyncDisposable
                 !source.Segments.Any(s=>s.UserLocked)&&source.Session.Gaps.Count==0)
             {
                 string text=TranscriptText.Render(source.Session with{OmitTerminalFullStop=false},source.Segments);
-                var protectedTerms=Settings.UseLexicon?Lexicon.Matches(text,terms,source.Session.ProjectId):[];
-                bool omit=SmartPunctuation.Format(text,protectedTerms)!=text;
+                var snap=lexiconSnapshot;
+                bool useSnap=snap.ProjectId==source.Session.ProjectId&&snap.CompiledAt!=DateTimeOffset.MinValue;
+                var protectedTerms=!Settings.UseLexicon?[]:useSnap?snap.Matcher.MatchProtectedTerms(text):Lexicon.Matches(text,terms,source.Session.ProjectId);
+                var habit=Settings.AdaptiveLearningEnabled&&useSnap?snap.HabitProfile:null;
+                bool omit=SmartPunctuation.Format(text,protectedTerms,habit)!=text;
                 source.UpdateSession(source.Session with{OmitTerminalFullStop=omit,Revision=source.Session.Revision+1});
                 if(ReferenceEquals(engine,source))Notify();
             }
@@ -645,7 +695,7 @@ public sealed partial class AppController : IAsyncDisposable
     public Task ParagraphAsync()=>OnActor(()=>{engine?.Paragraph();Status("将在下一个识别片段开始时换段。");});
     public Task EditAsync(string id,string text,string action="编辑")=>OnActor(()=>
     {
-        if(engine==null)return;engine.Edit(id,text,action,CanSaveMemory&&Settings.AllowLearning&&Settings.LearnCorrections&&engine.Session.AllowLearning);if(domainProfile?.Sources.Any(e=>e.SegmentId==id)==true)domainProfile=null;knowledgeEpoch++;CancelToken(extraction);Notify();
+        if(engine==null)return;engine.Edit(id,text,action,CanSaveMemory&&Settings.AllowLearning&&Settings.LearnCorrections&&engine.Session.AllowLearning);if(domainProfile?.Sources.Any(e=>e.SegmentId==id)==true)domainProfile=null;Volatile.Write(ref lexiconDirty,1);knowledgeEpoch++;CancelToken(extraction);Notify();
     });
     public Task UndoAsync(string id)=>EditAsync(id,"","撤销");
     public async Task<string> StopAndTextAsync(){await StopAsync(false);await FinishCurrentAsync();return TranscriptText.Render(await SnapshotAsync());}
@@ -715,7 +765,7 @@ public sealed partial class AppController : IAsyncDisposable
         {
             await OnActor(()=>{if(term.Scope!="*"&&term.Scope!=Settings.ProjectId)throw new ArgumentException("词条范围已变化，请重新选择。");knowledgeEpoch++;});
             await Repository.SaveUserTermAsync(term);await ReloadTerms();await OnActor(()=>Status("词条已保存，下次识别任务使用新词库。"));
-            if(Settings.UseLexicon&&Settings.AsrContext&&Environment.TickCount64-lastContextUpdate>=5000&&asr!=null&&(await SnapshotAsync()).State==CaptureState.Recording){lastContextUpdate=Environment.TickCount64;try{await asr.UpdateContextAsync(Lexicon.Context(NextHotwords()),lifetime.Token);}catch{}}
+            if(Settings.UseLexicon&&Settings.AsrContext&&Environment.TickCount64-lastContextUpdate>=5000&&asr!=null&&(await SnapshotAsync()).State==CaptureState.Recording){lastContextUpdate=Environment.TickCount64;try{await asr.UpdateContextAsync(CompiledLexicon.BuildAsrContext(NextHotwords(),lexiconSnapshot.DomainProfile,GetSameWindowPreviousContext(Volatile.Read(ref activeTurnWindow))),lifetime.Token);}catch{}}
         }
         finally{knowledgeGate.Release();}
     }
@@ -771,7 +821,11 @@ public sealed partial class AppController : IAsyncDisposable
                 await Repository.ReserveTermBudgetAsync(reserve,Settings.DailyExtractionTokens,at,cancelled);
                 UsageData? actual=null;
                 try{return await deepseek.CallAsync(TermGenerationRules.SystemPrompt,batch.Input,true,batch.MaxTokens,"term_generation",key.Trim(),batch.TimeoutMs,cancelled,u=>actual=u,batch.MaxThinking);}
-                finally{if(actual is{Unknown:false})await Repository.SaveUsageAsync(new("term_budget",actual.InputTokens+actual.OutputTokens-reserve,0,false,at));}
+                finally
+                {
+                    if(actual is{Unknown:false})await Repository.SaveUsageAsync(new("term_budget",actual.InputTokens+actual.OutputTokens-reserve,0,false,at));
+                    else if(actual==null)await Repository.SaveUsageAsync(new("term_budget",-reserve,0,false,at));
+                }
             });
             return await generator.GenerateAsync(options,progress,generation.Token);
         }
@@ -782,9 +836,10 @@ public sealed partial class AppController : IAsyncDisposable
     {
         if(string.IsNullOrWhiteSpace(text)||JsonCodec.Count(text)>600)throw new ArgumentException("试用文本应为 1—600 字。");
         string system=PolishRules.ResolvePrompt(prompt);
-        var protectedTerms=Settings.UseLexicon?Lexicon.Matches(text,terms,Settings.ProjectId):[];
+        var snap=lexiconSnapshot;
+        var protectedTerms=!Settings.UseLexicon?[]:snap.ProjectId==Settings.ProjectId&&snap.CompiledAt!=DateTimeOffset.MinValue?snap.Matcher.MatchProtectedTerms(text):Lexicon.Matches(text,terms,Settings.ProjectId);
         string result=await deepseek.CallAsync(system,new{current_text=text,protected_terms=protectedTerms},false,1536,"polish_preview",key,12000,token);
-        return PolishRules.Validate(text,result,protectedTerms);
+        return PolishRules.Validate(text,result,protectedTerms,Settings.SmartPunctuationEnabled,Settings.AdaptiveLearningEnabled?snap.HabitProfile:null);
     }
     public async Task TestDeepSeekAsync(){await deepseek.CallAsync(Settings.EffectivePolishPrompt,new{current_text="嗯，这个方案我们先试一下。",protected_terms=Array.Empty<string>()},false,128,"polish",Keys.DeepSeekKey,8000,lifetime.Token);}
     // Opening an endpoint makes blocking COM calls with no timeout of their own (a

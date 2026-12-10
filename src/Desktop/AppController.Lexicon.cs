@@ -5,38 +5,158 @@ namespace RealtimeTranscription.Desktop;
 public sealed partial class AppController
 {
     private IReadOnlyList<TermData> approvedCorrections=[];
-    private IEnumerable<TermData> EligibleTerms(DateTimeOffset at)
-    {
-        if (!MemoryAvailable || !Settings.UseLexicon) return [];
-        var scoped = terms.Where(t => t.Scope == Settings.ProjectId || t.Scope == "*");
-        var personal = scoped.Where(t => t.Origin != "Predicted" && t.State == TermState.Enabled);
-        if (!Settings.DomainLexiconEnabled || !Settings.SaveMemory || !Settings.AllowLearning) return personal;
+    private long activeTurnWindow;
+    private readonly object windowContextSync = new();
+    private (long WindowHandle, string ProjectId, string TailText, DateTimeOffset UpdatedAt) lastWindowContext;
 
-        var personalWords = personal.Select(t => Lexicon.WordKey(t.Text)).ToHashSet(StringComparer.Ordinal);
-        var globalWords = scoped.Where(t => t.Scope == "*").Select(t => Lexicon.WordKey(t.Text)).ToHashSet(StringComparer.Ordinal);
-        var predicted = scoped.Where(t => t.Origin == "Predicted" && t.State == TermState.Enabled
-            && DomainLexicon.Active(t, domainProfile, at) && !globalWords.Contains(Lexicon.WordKey(t.Text)) && !personalWords.Contains(Lexicon.WordKey(t.Text))
-            && !personalWords.Contains(Lexicon.WordKey(t.PredictionHeardForm)));
-        return personal.Concat(predicted);
+    public void SetActiveTurnWindow(long windowHandle) => Volatile.Write(ref activeTurnWindow, windowHandle);
+
+    public void RecordWindowDelivery(long windowHandle, string deliveredText, DateTimeOffset? at = null)
+    {
+        if (windowHandle == 0 || string.IsNullOrWhiteSpace(deliveredText)) return;
+        string trimmed = deliveredText.Trim();
+        string tail = JsonCodec.Count(trimmed) <= 150
+            ? trimmed
+            : string.Concat(trimmed.EnumerateRunes().TakeLast(150).Select(r => r.ToString()));
+        lock (windowContextSync)
+        {
+            lastWindowContext = (windowHandle, Settings.ProjectId, tail, at ?? DateTimeOffset.UtcNow);
+        }
+    }
+
+    public string GetSameWindowPreviousContext(long windowHandle, DateTimeOffset? now = null)
+    {
+        if (windowHandle == 0) return "";
+        var at = now ?? DateTimeOffset.UtcNow;
+        lock (windowContextSync)
+        {
+            if (lastWindowContext.WindowHandle != windowHandle
+                || lastWindowContext.ProjectId != Settings.ProjectId
+                || (at - lastWindowContext.UpdatedAt) > TimeSpan.FromMinutes(5))
+                return "";
+            return lastWindowContext.TailText;
+        }
     }
 
     public IReadOnlyList<TermData> NextHotwords()
     {
-        const int limit = 200;
+        if (!MemoryAvailable || !Settings.UseLexicon) return [];
+        var snap = lexiconSnapshot;
         var at = DateTimeOffset.UtcNow;
-        var eligible = EligibleTerms(at).ToArray();
-        var candidates = eligible.Where(t => t.Origin != "Predicted");
-        if (!Settings.DynamicLexicon) candidates = candidates.Select(t => t with { UsageCount = 0, CorrectionCount = 0, LastUsedAt = null, LastCorrectedAt = null });
-        var manual = Lexicon.Select(candidates, Settings.ProjectId, at);
-        int pinned = manual.Count(t => t.Pinned);
-        var predicted = eligible.Where(t => t.Origin == "Predicted").OrderByDescending(DomainLexicon.Score)
-            .ThenBy(t => t.Text, StringComparer.Ordinal).Take(Math.Min(20, limit - pinned)).Select(t => t with { Weight = 1 }).ToArray();
-        int ordinarySlots = limit - predicted.Length - pinned;
-        var ordinary = manual.Where(t => !t.Pinned).Take(ordinarySlots).Select(t => t.Id).ToHashSet(StringComparer.Ordinal);
-        return manual.Where(t => t.Pinned || ordinary.Contains(t.Id))
-            .Select(t => t with { Weight = Settings.DynamicLexicon ? Lexicon.EffectiveWeight(t, at) : t.Weight }).Concat(predicted).ToArray();
+        if (Volatile.Read(ref lexiconDirty) == 0
+            && snap.ProjectId == Settings.ProjectId
+            && ReferenceEquals(snap.DomainProfile, domainProfile)
+            && snap.CompiledAt != DateTimeOffset.MinValue
+            && (at - snap.CompiledAt) < TimeSpan.FromMinutes(5))
+        {
+            return snap.PreselectedHotwords;
+        }
+        return CompiledLexicon.SelectHotwords(terms, Settings, MemoryAvailable, domainProfile, at);
     }
-    private int EligibleHotwords() => EligibleTerms(DateTimeOffset.UtcNow).Select(t => Lexicon.WordKey(t.Text)).Distinct(StringComparer.Ordinal).Count();
+
+    private int EligibleHotwords()
+    {
+        if (!MemoryAvailable || !Settings.UseLexicon) return 0;
+        var snap = lexiconSnapshot;
+        var at = DateTimeOffset.UtcNow;
+        if (Volatile.Read(ref lexiconDirty) == 0
+            && snap.ProjectId == Settings.ProjectId
+            && ReferenceEquals(snap.DomainProfile, domainProfile)
+            && snap.CompiledAt != DateTimeOffset.MinValue
+            && (at - snap.CompiledAt) < TimeSpan.FromMinutes(5))
+        {
+            return snap.EligibleHotwordCount;
+        }
+        return CompiledLexicon.EligibleTerms(terms, Settings, MemoryAvailable, domainProfile, at)
+            .Select(t => Lexicon.WordKey(t.Text))
+            .Distinct(StringComparer.Ordinal)
+            .Count();
+    }
+
+    internal bool CanObserveAdaptivePostDelivery() =>
+        CanSaveMemory && Settings.AllowLearning && Settings.AdaptiveLearningEnabled;
+
+    public async Task<bool> ObservePostDeliveryAnchorAsync(
+        string sessionId,
+        string deliveredText,
+        string observedWindow,
+        DateTimeOffset? now = null)
+    {
+        if (!CanObserveAdaptivePostDelivery()) return false;
+        var aligned = PostDeliveryLearning.AlignAnchorWindow(deliveredText, observedWindow);
+        if (aligned is not { } span) return false;
+        var changes = Settings.LearnCorrections ? CorrectionRules.Detect(span.DeliveredSpan, span.EditedSpan) : [];
+        await Repository.BarrierAsync();
+        bool changed = await Repository.ObserveLiveAdaptiveLearningAsync(
+            Settings.ProjectId,
+            sessionId,
+            span.DeliveredSpan,
+            span.EditedSpan,
+            changes,
+            learnHabits: true,
+            learnTerms: Settings.LearnCorrections,
+            at: now);
+        if (changed)
+        {
+            await ReloadTerms();
+            LogEvent("AdaptiveAnchorObserved", turnId: sessionId, fields: [("Corrections", changes.Count)]);
+        }
+        return changed;
+    }
+
+    public async Task<bool> ObserveRetryUtteranceAsync(
+        string retrySessionId,
+        string retractedText,
+        string retryText,
+        DateTimeOffset? now = null)
+    {
+        if (!CanObserveAdaptivePostDelivery() || !Settings.LearnCorrections) return false;
+        var changes = PostDeliveryLearning.CompareRetryUtterances(retractedText, retryText);
+        if (changes.Count == 0) return false;
+        await Repository.BarrierAsync();
+        bool changed = await Repository.ObserveLiveAdaptiveLearningAsync(
+            Settings.ProjectId,
+            retrySessionId,
+            retractedText,
+            retryText,
+            changes,
+            learnHabits: false,
+            learnTerms: true,
+            at: now);
+        if (changed)
+        {
+            await ReloadTerms();
+            LogEvent("AdaptiveRetryObserved", turnId: retrySessionId, fields: [("Corrections", changes.Count)]);
+        }
+        return changed;
+    }
+
+    public async Task ResetHabitProfileAsync()
+    {
+        if (!MemoryAvailable) return;
+        await knowledgeGate.WaitAsync();
+        try
+        {
+            await Repository.ResetHabitProfileAsync(Settings.ProjectId);
+            await ReloadTerms();
+            await OnActor(() => Status("已重置本项目的个人排版与口头禅习惯画像。"));
+        }
+        finally { knowledgeGate.Release(); }
+    }
+
+    public async Task BlockHabitFillerAsync(string filler)
+    {
+        if (!MemoryAvailable) return;
+        await knowledgeGate.WaitAsync();
+        try
+        {
+            var updated = lexiconSnapshot.HabitProfile.BlockFiller(filler, DateTimeOffset.UtcNow);
+            await Repository.SaveHabitProfileAsync(updated);
+            await ReloadTerms();
+            await OnActor(() => Status($"已永久屏蔽对口头起手词「{filler}」的自动清理。"));
+        }
+        finally { knowledgeGate.Release(); }
+    }
 
     public async Task<string> LexiconReportAsync()
     {

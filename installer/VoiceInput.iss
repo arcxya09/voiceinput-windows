@@ -9,6 +9,9 @@
 #ifndef OutputDir
   #error OutputDir is required
 #endif
+#ifndef NumericVersion
+  #define NumericVersion AppVersion + ".0"
+#endif
 
 [Setup]
 AppId={{D2D24A36-3D20-4EAE-9A0B-82C57CF0C671}
@@ -34,9 +37,10 @@ OutputBaseFilename=VoiceInput-Setup-{#AppVersion}
 SetupIconFile={#PackageDir}\app\Assets\AppIcon.ico
 UninstallDisplayIcon={app}\VoiceInput.exe
 UninstallDisplayName=VoiceInput
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#NumericVersion}
 VersionInfoProductName=VoiceInput
-VersionInfoProductVersion={#AppVersion}
+VersionInfoProductVersion={#NumericVersion}
+VersionInfoProductTextVersion={#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

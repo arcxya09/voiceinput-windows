@@ -1,6 +1,8 @@
 param([switch]$UpdateDependencyLocks)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+[Environment]::CurrentDirectory = $PSScriptRoot
+Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
 function Invoke-Dotnet {
     param([string[]]$DotnetArgs)
     & dotnet @DotnetArgs
@@ -62,7 +64,7 @@ $ResourceIndices = @(Get-ChildItem -LiteralPath $PublishDirectory -Filter '*.pri
 if ($ResourceIndices.Count -eq 0) { Write-WinUIResourceDiagnostics; throw 'Portable WinUI package is missing its application resource index.' }
 Write-Host "Application resource indices: $($ResourceIndices.Name -join ', ')"
 $AppVersion = [string]([xml](Get-Content Directory.Build.props -Raw)).Project.PropertyGroup.Version
-if ($AppVersion -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version.' }
+if ($AppVersion -notmatch '^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$') { throw 'Invalid release version.' }
 $PackageDirectory = 'artifacts/package/win-x64'
 if (Test-Path $PackageDirectory) { Remove-Item $PackageDirectory -Recurse -Force }
 [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($PackageDirectory)) | Out-Null

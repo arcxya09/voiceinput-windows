@@ -99,16 +99,23 @@ public sealed partial class MemoryRepository
             var sources=LiveCorrectionEvidence(c,candidate);if(sources.Count==0)throw new InvalidOperationException("纠错来源已撤销、删除或关闭学习许可。");
             if(approval.Scope!="*"&&approval.Scope!=project)throw new ArgumentException("词条范围无效。");
             string word=TermGenerationRules.Normalize(approval.Text);string alias=approval.Original.Trim();
-            var requested=new TermData{Scope=approval.Scope,Text=word,Alias=alias,Category=approval.Category.Trim(),Weight=approval.Weight,Origin="CorrectionLearning",Pinned=true,Protect=true};requested.Validate();
+            // Pinned is reserved strictly for user-pinned core vocabulary so confirmed corrections never starve L0 hotword slots.
+            var requested=new TermData{Scope=approval.Scope,Text=word,Alias=alias,Category=approval.Category.Trim(),Weight=approval.Weight,Origin="CorrectionLearning",Pinned=false,Protect=true};requested.Validate();
             if(alias.Any(char.IsControl))throw new ArgumentException("旧写法不能包含控制字符。");
             var existing=ReadTerms(c,requested.Scope);var old=existing.FirstOrDefault(t=>SameWord(t,requested));
             if(old?.State==TermState.Disabled)throw new InvalidOperationException("词库中已有禁用的同名词条。请先在词库中启用，再确认学习。");
-            if(old==null&&existing.Count>=5000)throw new InvalidOperationException("此范围达到 5,000 个词条上限。");
+            if(old==null)
+            {
+                if(existing.Count>=CompiledLexicon.MaxScopeTerms)
+                    existing=EvictScopeOverflow(c,requested.Scope,DateTimeOffset.UtcNow,incomingManualCount:1);
+                if(existing.Count>=CompiledLexicon.MaxScopeTerms)
+                    throw new InvalidOperationException($"此范围达到 {CompiledLexicon.MaxScopeTerms} 个词条上限。");
+            }
             // Each decision owns its confirmed alias. The shared vocabulary entry carries only
             // a legacy display alias; adding another pronunciation never replaces an older rule.
             var related=old==null?[]:ReadAllCorrectionDecisions(c).Where(d=>d.State==CorrectionState.Learned&&d.TermId==old.Id).ToArray();
             var baseline=CorrectionBaseline(old,related);
-            result=old==null?requested:old with{Text=word,Alias=old.Alias.Length==0?alias:old.Alias,Origin=old.Origin is "Extracted" or "Predicted"?"CorrectionLearning":old.Origin,State=TermState.Enabled,Weight=Math.Max(old.Weight,requested.Weight),Pinned=true,Protect=true,Revision=old.Revision+1,UpdatedAt=DateTimeOffset.UtcNow};
+            result=old==null?requested:old with{Text=word,Alias=old.Alias.Length==0?alias:old.Alias,Origin=old.Origin is "Extracted" or "Predicted" or "AutoTrial"?"CorrectionLearning":old.Origin,State=TermState.Enabled,Weight=Math.Max(old.Weight,requested.Weight),Pinned=old.Pinned,Protect=true,Revision=old.Revision+1,UpdatedAt=DateTimeOffset.UtcNow};
             SaveTerm(c,result);
             // Sibling mapping changes are not a manual edit of the vocabulary. Keep their
             // rollback watermark current while retaining guards against actual later user edits.
@@ -223,5 +230,168 @@ public sealed partial class MemoryRepository
         using(var reader=query.ExecuteReader())while(reader.Read())all.Add(Unpack<CorrectionCandidate>((byte[])reader[0]));
         foreach(var value in all.Where(x=>x.TermId==termId))
         {SaveCorrection(c,value with{State=CorrectionState.Ignored,Revision=value.Revision+1,TermId=null,PriorTerm=null,AppliedTermRevision=0,LearnedText="",LearnedScope=""});MarkCorrectionDecision(c,value.Id,true);}
+    }
+
+    /// <summary>
+    /// Records unprivileged post-delivery anchor readback or backspace+retry observations:
+    /// updates UserHabitProfile EMA counters, enters new safe corrections into L2 AutoTrial sandbox,
+    /// and promotes corroborated (>= 2 distinct sessions) safe corrections to L1 Core + revocable auto-replacement.
+    /// Never resurrects terms/pairs previously deleted, disabled, or ignored by the user.
+    /// </summary>
+    public async Task<bool> ObserveLiveAdaptiveLearningAsync(
+        string project,
+        string sessionId,
+        string beforeText,
+        string afterText,
+        IReadOnlyList<CorrectionChange> changes,
+        bool learnHabits,
+        bool learnTerms,
+        DateTimeOffset? at = null)
+    {
+        bool changed = false;
+        var now = at ?? DateTimeOffset.UtcNow;
+        await WriteAsync(c =>
+        {
+            if (Dead(c, "project", project) || Dead(c, "session", sessionId)) return;
+            using var tx = c.BeginTransaction();
+            using (var sessionCmd = Command(c, "SELECT payload FROM sessions WHERE id=$id", ("$id", sessionId)))
+            {
+                if (sessionCmd.ExecuteScalar() is byte[] sessionBytes)
+                {
+                    var savedSession = Unpack<SessionData>(sessionBytes);
+                    if (!savedSession.AllowLearning || savedSession.ProjectId != project) return;
+                }
+            }
+
+            if (learnHabits && beforeText != afterText)
+            {
+                var currentHabit = ReadHabitProfile(c, project);
+                var nextHabit = currentHabit.ObserveEdit(beforeText, afterText, now);
+                if (!ReferenceEquals(nextHabit, currentHabit))
+                {
+                    SaveHabitProfile(c, nextHabit);
+                    changed = true;
+                }
+            }
+
+            if (learnTerms && changes.Count > 0)
+            {
+                var blocked = ReadSuppressed(c, project);
+                var existingTerms = ReadTerms(c, project);
+                var globalTerms = project == "*" ? [] : ReadTerms(c, "*");
+                var decisions = ReadAllCorrectionDecisions(c).Where(d => d.ProjectId == project).ToList();
+
+                string segmentId = sessionId;
+                using (var segCmd = Command(c, "SELECT id FROM segments WHERE session=$s ORDER BY task_order DESC,sentence DESC LIMIT 1", ("$s", sessionId)))
+                {
+                    if (segCmd.ExecuteScalar() is string sid && sid.Length > 0) segmentId = sid;
+                }
+
+                foreach (var item in changes)
+                {
+                    if (!ConfirmedCorrections.IsSafePair(item.Original, item.Corrected)) continue;
+                    string word = TermGenerationRules.Normalize(item.Corrected);
+                    string original = item.Original.Trim();
+                    if (word.Length == 0 || original.Length == 0 || original.Any(char.IsControl)) continue;
+
+                    // Permanent suppression guard: never auto-resurrect deleted, disabled, or ignored items.
+                    if (blocked.Contains(project + "\n" + word) || blocked.Contains("*\n" + word)) continue;
+                    if (existingTerms.Any(t => Lexicon.SameWord(t.Text, word) && t.State == TermState.Disabled)) continue;
+                    if (globalTerms.Any(t => Lexicon.SameWord(t.Text, word) && t.State == TermState.Disabled)) continue;
+                    if (decisions.Any(d => d.State == CorrectionState.Ignored && d.Original == original && (d.Corrected == word || d.LearnedText == word))) continue;
+
+                    string rawQuote = item.AfterContext.Length > 0 ? item.AfterContext : afterText;
+                    string quote = CompiledLexicon.TrimEvidenceQuote(rawQuote, word, CompiledLexicon.MaxEvidenceQuoteRunes);
+                    var evidence = new TermEvidence(sessionId, segmentId, 1, 0, quote, false);
+
+                    var old = existingTerms.FirstOrDefault(t => Lexicon.SameWord(t.Text, word));
+                    if (old == null)
+                    {
+                        var trial = new TermData
+                        {
+                            Scope = project,
+                            Text = word,
+                            Alias = original,
+                            Category = "专业术语",
+                            Origin = "AutoTrial",
+                            State = TermState.Enabled,
+                            Weight = 2,
+                            Protect = false,
+                            UpdatedAt = now,
+                            Evidence = [evidence]
+                        };
+                        try { trial.Validate(); } catch (ArgumentException) { continue; }
+                        SaveTerm(c, trial);
+                        existingTerms.Add(trial);
+                        changed = true;
+                    }
+                    else if (old.Origin is "AutoTrial" or "Predicted" or "Extracted")
+                    {
+                        var mergedEvidence = CompiledLexicon.CapEvidence(old.Evidence.Concat([evidence]), word, trimQuotes: true);
+                        int distinctSessions = mergedEvidence.Select(e => e.SessionId).Distinct(StringComparer.Ordinal).Count();
+                        if (distinctSessions >= 2)
+                        {
+                            var promoted = old.WithoutPrediction() with
+                            {
+                                Origin = "AutoPromoted",
+                                State = TermState.Enabled,
+                                Weight = Math.Max(3, old.Weight),
+                                Protect = true,
+                                Alias = old.Alias.Length > 0 ? old.Alias : original,
+                                Evidence = mergedEvidence,
+                                Revision = old.Revision + 1,
+                                UpdatedAt = now
+                            };
+                            SaveTerm(c, promoted);
+                            existingTerms.RemoveAll(t => t.Id == promoted.Id);
+                            existingTerms.Add(promoted);
+
+                            // Activate revocable automatic replacement if unambiguous.
+                            bool conflictingAlias = decisions.Any(d => d.State == CorrectionState.Learned
+                                && d.LearnedAlias == original && d.LearnedText != word);
+                            if (!conflictingAlias)
+                            {
+                                var existingDecision = decisions.FirstOrDefault(d => d.Original == original && d.Corrected == word);
+                                var learnedDecision = (existingDecision ?? new CorrectionCandidate
+                                {
+                                    ProjectId = project,
+                                    Original = original,
+                                    Corrected = word
+                                }) with
+                                {
+                                    State = CorrectionState.Learned,
+                                    Revision = (existingDecision?.Revision ?? 0) + 1,
+                                    LearnedText = word,
+                                    LearnedScope = project,
+                                    LearnedAlias = original,
+                                    AutomaticReplacement = true,
+                                    TermId = promoted.Id,
+                                    AppliedTermRevision = promoted.Revision,
+                                    PriorTerm = old.Origin == "AutoTrial" ? null : old
+                                };
+                                SaveCorrection(c, learnedDecision);
+                                MarkCorrectionDecision(c, learnedDecision.Id, true);
+                                decisions.RemoveAll(d => d.Id == learnedDecision.Id);
+                                decisions.Add(learnedDecision);
+                            }
+                            changed = true;
+                        }
+                        else if (mergedEvidence.Count != old.Evidence.Count || old.UpdatedAt != now)
+                        {
+                            var updated = old with { Evidence = mergedEvidence, Revision = old.Revision + 1, UpdatedAt = now };
+                            SaveTerm(c, updated);
+                            existingTerms.RemoveAll(t => t.Id == updated.Id);
+                            existingTerms.Add(updated);
+                            changed = true;
+                        }
+                    }
+                }
+
+                if (changed) EvictScopeOverflow(c, project, now);
+            }
+
+            tx.Commit();
+        });
+        return changed;
     }
 }

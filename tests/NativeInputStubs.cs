@@ -4,7 +4,7 @@ using RealtimeTranscription.Core;
 namespace RealtimeTranscription.Desktop.Input;
 public record NativeTarget(IntPtr Window,IntPtr Focus,uint Thread,uint Process);
 public record InputTarget(NativeTarget Native,string WorkerId="test",string CaptureId="test",bool CheckSelection=true);
-public record PhysicalSignal(string Kind,int Key=0,long At=0,NativeTarget? Target=null,long ActivityVersion=0,long CancellationVersion=0,string InputCategory="Other");
+public record PhysicalSignal(string Kind,int Key=0,long At=0,NativeTarget? Target=null,long ActivityVersion=0,long CancellationVersion=0,string InputCategory="Other",bool CtrlHeld=false);
 public record TargetCapture(InputTarget? Target,string Code,string Message);
 public record DeliveryResult(string State,string Message,int Accepted=0)
 {
@@ -15,27 +15,33 @@ internal static class Win32
 {
     public static NativeTarget? Target=new(new IntPtr(11),new IntPtr(12),13,14);
     public static FocusObservation Window=FocusObservation.Stable,Focus=FocusObservation.Stable;
+    public static bool IsComposing;
     // Models another hook consuming Ctrl: no asynchronous down bit is visible.
     public static bool Down(int key)=>false;
     public static NativeTarget? Current(bool allowMissingFocus=false)=>Target;
     public static FocusObservation Observe(NativeTarget target)=>Focus;
     public static FocusObservation ObserveWindow(NativeTarget target)=>Window;
     public static uint GetClipboardSequenceNumber()=>TextDelivery.Sequence;
+    public static bool Composing(IntPtr hwnd)=>IsComposing;
 }
 public sealed class PhysicalHook(Action<PhysicalSignal> signal,Func<bool>? awaitingDelivery=null):IDisposable
 {
     public static PhysicalHook? Latest;
+    public Func<bool>? AwaitingDelivery {get;}=awaitingDelivery;
     public Task Ready {get;}=Task.CompletedTask;
     public int Trigger=>0xA3;
     public void Configure(string key)=>Latest=this;
     public void Enable(bool enabled){}
+    public void ResetHeld(){}
     public void Emit(string kind,long? at=null,string inputCategory="Keyboard")=>signal(new(kind,kind is "down" or "up"?Trigger:27,at??Environment.TickCount64,Win32.Current(true),InputCategory:inputCategory));
+    public void EmitKey(int vk,bool ctrlHeld=false,long? at=null)=>signal(new("activity",vk,at??Environment.TickCount64,Win32.Current(true),InputCategory:"Keyboard",CtrlHeld:ctrlHeld));
     public void Dispose(){}
 }
 public static class TextDelivery
 {
     public static string CaptureCode="Ready",SentText="",CopiedText="",DirectMode="Unsupported",DirectUnsupportedDiagnostic="StubUnsupported",TypedText="";
-    public static int Sends,Copies,CopyAttempts,Types,TypeAttempts;
+    public static string? AnchorText;
+    public static int Sends,Copies,CopyAttempts,Types,TypeAttempts,AnchorReads;
     public static bool ReplaceClipboardDuringDirect, ClipboardBusy,BlockPaste,ClipboardChangesBeforePaste,PauseBeforeCopy,PauseBeforeSend;
     public static TaskCompletionSource CopyEntered=NewGate(),CopyRelease=NewGate(),SendEntered=NewGate(),SendRelease=NewGate(),CancellationObserved=NewGate();
     private static TaskCompletionSource NewGate()=>new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -97,10 +103,15 @@ public static class TextDelivery
             return new("Blocked","未投递");
         Sends++;SentText=text;dispatched?.Invoke();return new("PasteSent","正文保留在剪贴板",4);
     }
+    public static Task<string?> ReadAnchorAsync(NativeTarget target,CancellationToken token)
+    {
+        AnchorReads++;
+        return Task.FromResult(AnchorText);
+    }
     public static void Reset()
     {
-        CaptureCode="Ready";Sends=Copies=CopyAttempts=Types=TypeAttempts=0;SentText=CopiedText=TypedText="";DirectMode="Unsupported";DirectUnsupportedDiagnostic="StubUnsupported";ReplaceClipboardDuringDirect=ClipboardBusy=BlockPaste=ClipboardChangesBeforePaste=PauseBeforeCopy=PauseBeforeSend=false;Sequence=10;
+        CaptureCode="Ready";Sends=Copies=CopyAttempts=Types=TypeAttempts=AnchorReads=0;SentText=CopiedText=TypedText="";AnchorText=null;DirectMode="Unsupported";DirectUnsupportedDiagnostic="StubUnsupported";ReplaceClipboardDuringDirect=ClipboardBusy=BlockPaste=ClipboardChangesBeforePaste=PauseBeforeCopy=PauseBeforeSend=false;Sequence=10;
         CopyEntered=NewGate();CopyRelease=NewGate();SendEntered=NewGate();SendRelease=NewGate();CancellationObserved=NewGate();
-        Win32.Target=new(new IntPtr(11),new IntPtr(12),13,14);Win32.Window=Win32.Focus=FocusObservation.Stable;
+        Win32.Target=new(new IntPtr(11),new IntPtr(12),13,14);Win32.Window=Win32.Focus=FocusObservation.Stable;Win32.IsComposing=false;
     }
 }

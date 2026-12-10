@@ -38,8 +38,8 @@ internal static class HistoryLearningIntegrationRegression
             await f.Reopen();
             using var frame = JsonDocument.Parse(BailianProtocol.Start("next-turn", f.App.Settings, f.App.NextHotwords()));
             var vocabulary = frame.RootElement.GetProperty("payload").GetProperty("parameters").GetProperty("vocabulary");
-            Check(vocabulary.EnumerateObject().Count() == 1 && vocabulary.GetProperty(Candidate).GetInt32() == 1,
-                "识别请求应只带低权重的候选写法");
+            Check(vocabulary.EnumerateObject().Count() == 1 && vocabulary.GetProperty(Candidate).GetInt32() == 3,
+                "识别请求应为跨轮实证易混词赋予分级权重 3");
             Check(f.App.Terms.Single().Alias.Length == 0 && (await f.App.Repository.ActiveCorrectionTermsAsync("default")).Count == 0,
                 "模型猜测不可创建自动替换");
             Check((await f.App.Repository.SegmentsAsync(first.Session.Id)).Single().RawText == First

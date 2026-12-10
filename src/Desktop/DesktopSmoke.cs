@@ -134,7 +134,7 @@ public static class DesktopSmoke
             Require(CanonicalLines(output.Text) == CanonicalLines(text),
                 "The repeated history snapshot changed the fixture text. Expected fixture: " + JsonSerializer.Serialize(text) +
                     "; actual fixture: " + JsonSerializer.Serialize(output.Text));
-            string version = typeof(MainWindow).Assembly.GetName().Version!.ToString(3);
+            string version = AppController.DisplayVersion;
             await UntilAsync(() => Find<TextBlock>(window, "VersionInfo").Text.Contains(version) && Find<TextBlock>(window, "HotkeyHint").Text.Contains("F9"),
                 "The displayed version or configured hotkey is stale.");
             checks.Add("Production controller updates transcript, Unicode count, and native WinUI lexicon list");

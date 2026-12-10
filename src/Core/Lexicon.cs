@@ -40,14 +40,21 @@ public static class Lexicon
     /// </summary>
     public static int EffectiveWeight(TermData term, DateTimeOffset? now = null)
     {
-        if (term.Origin == "Predicted") return 1;
+        if (term.Origin == "Predicted")
+            return term.PredictionHeardForm.Length > 0 ? (term.PredictionDifficulty >= 5 ? 3 : 2) : 1;
+        if (term.Origin == "AutoTrial")
+            return Math.Clamp(term.Weight, 1, 2);
         double learned = LearningScore(term, now ?? DateTimeOffset.UtcNow);
-        return Math.Clamp(Math.Clamp(term.Weight, 1, 5) + (learned >= 32 ? 2 : learned >= 18 ? 1 : 0), 1, 5);
+        int effective = Math.Clamp(Math.Clamp(term.Weight, 1, 5) + (learned >= 32 ? 2 : learned >= 18 ? 1 : 0), 1, 5);
+        return CompiledLexicon.IsShortUnpinnedAsciiAbbreviation(term) ? Math.Min(effective, 3) : effective;
     }
 
-    private static double LearningScore(TermData term, DateTimeOffset now) =>
-        ActivityScore(term.UsageCount, term.LastUsedAt, now, 24, 12, 30)
-        + ActivityScore(term.CorrectionCount, term.LastCorrectedAt, now, 12, 6, 90);
+    private static double LearningScore(TermData term, DateTimeOffset now)
+    {
+        double usage = Math.Min(36, Math.Max(term.DecayedUsageScore, ActivityScore(term.UsageCount, term.LastUsedAt, now, 24, 12, 30)));
+        double correction = Math.Min(18, Math.Max(term.DecayedCorrectionScore, ActivityScore(term.CorrectionCount, term.LastCorrectedAt, now, 12, 6, 90)));
+        return usage + correction;
+    }
 
     private static double ActivityScore(long count, DateTimeOffset? last, DateTimeOffset now, double countCap, double recentCap, double halfLifeDays)
     {
@@ -58,20 +65,25 @@ public static class Lexicon
         double frequency = Math.Min(countCap, 4 * Math.Log2(1 + (double)count));
         return frequency * (0.25 + 0.75 * freshness) + recentCap * freshness;
     }
-    public static string[] Matches(string raw, IEnumerable<TermData> all, string project) => all.Where(t => t.State == TermState.Enabled && t.Protect && (t.Scope == "*" || t.Scope == project) && ContainsTerm(raw, t.Text)).Select(t => t.Text).Distinct(StringComparer.Ordinal).ToArray();
+    public static string[] Matches(string raw, IEnumerable<TermData> all, string project)
+    {
+        if (string.IsNullOrEmpty(raw)) return [];
+        var candidates = all.Where(t => t.State == TermState.Enabled && t.Protect && (t.Scope == "*" || t.Scope == project)).ToArray();
+        if (candidates.Length == 0) return [];
+        if (candidates.Length >= 8) return new AhoCorasickMatcher(candidates, []).MatchProtectedTerms(raw);
+        return candidates.Where(t => ContainsTerm(raw, t.Text)).Select(t => t.Text).Distinct(StringComparer.Ordinal).ToArray();
+    }
     public static bool ContainsTerm(string text, string term)
     {
-        if (term.Length == 0) return false;
+        if (term.Length == 0 || text.Length < term.Length) return false;
         int start = 0;
         while ((start = text.IndexOf(term, start, StringComparison.Ordinal)) >= 0)
         {
-            bool word = term.Any(c => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z');
-            if (!word || ((start == 0 || !AsciiWord(text[start-1])) && (start + term.Length == text.Length || !AsciiWord(text[start+term.Length])))) return true;
-            start += term.Length;
+            if (CompiledLexicon.IsTermBoundary(text, start, start + term.Length)) return true;
+            start++;
         }
         return false;
     }
-    private static bool AsciiWord(char c) => c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '_';
     public static string Context(IEnumerable<TermData> terms)
     {
         string result = "领域词：";

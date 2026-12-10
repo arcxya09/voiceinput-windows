@@ -224,13 +224,13 @@ static class ControllerRegression
             await f.App.EditAsync(source.Segment.Id,"保存失败。");await f.App.DeleteCurrentProjectAsync();f.Protector.Fail=null;
             await f.App.RetrySaveAsync();Check((await f.App.SnapshotAsync()).Unsaved==0&&await f.App.Repository.LoadSessionAsync(source.Session.Id)==null);
         });
-        await test("R03 范围容量在写入时复核，跨越五千词的导入整批回滚",async()=>
+        await test("R03 范围容量在写入时复核，跨越七百五十词上限的手工导入整批回滚",async()=>
         {
-            await using var f=await ControllerFixture.Create();await f.App.Repository.ImportTermsAsync(Enumerable.Range(0,4999).Select(i=>new TermData{Text="词条"+i}).ToArray());
-            bool rejected=false;try{await f.App.ImportTermsAsync([new(){Text="第5000词"},new(){Text="第5001词"}]);}catch(ArgumentException){rejected=true;}
-            Check(rejected&&(await f.App.Repository.TermsAsync("default")).Count==4999);
+            await using var f=await ControllerFixture.Create();await f.App.Repository.ImportTermsAsync(Enumerable.Range(0,CompiledLexicon.MaxScopeTerms-1).Select(i=>new TermData{Text="词条"+i}).ToArray());
+            bool rejected=false;try{await f.App.ImportTermsAsync([new(){Text="第750词"},new(){Text="第751词"}]);}catch(ArgumentException){rejected=true;}
+            Check(rejected&&(await f.App.Repository.TermsAsync("default")).Count==CompiledLexicon.MaxScopeTerms-1);
             await f.App.SaveTermAsync(new(){Text="最后一个"});rejected=false;try{await f.App.SaveTermAsync(new(){Text="超过上限"});}catch(InvalidOperationException){rejected=true;}
-            Check(rejected&&(await f.App.Repository.TermsAsync("default")).Count==5000);
+            Check(rejected&&(await f.App.Repository.TermsAsync("default")).Count==CompiledLexicon.MaxScopeTerms);
         });
         await test("R06 空撤销历史兼容，超过两万字的长原文仍可撤销和恢复",async()=>
         {
@@ -247,7 +247,7 @@ static class ControllerRegression
                 var source=await f.Seed("瞬时错误应重试。");await f.App.LoadSessionAsync(source.Session);
                 if(all)Check((await f.App.ExtractAllHistoryAsync(null,CancellationToken.None)).Completed);else await f.App.ExtractAsync();
                 Check(calls==2&&(await f.Session(source.Session.Id)).LearnedVersions.Count==1&&f.App.Terms.Count==0);
-                Check((await f.App.Repository.UsageAsync()).Where(u=>u.Purpose=="term_budget").Sum(u=>u.InputTokens+u.OutputTokens)>100);
+                Check((await f.App.Repository.UsageAsync()).Where(u=>u.Purpose=="term_budget").Sum(u=>u.InputTokens+u.OutputTokens)==100);
             }
         });
     }

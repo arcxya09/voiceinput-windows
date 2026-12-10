@@ -58,7 +58,7 @@ internal static class Program
                 Log = new RuntimeLog(Path.Combine(DataDirectory,"logs"));
                 Log.Write("Application","ProcessStarted",fields:new Dictionary<string,object?>
                 {
-                    ["version"]=typeof(Program).Assembly.GetName().Version?.ToString(3),
+                    ["version"]=AppController.DisplayVersion,
                     ["windowsVersion"]=Environment.OSVersion.Version.ToString(),
                     ["osArchitecture"]=RuntimeInformation.OSArchitecture,
                     ["processArchitecture"]=RuntimeInformation.ProcessArchitecture,

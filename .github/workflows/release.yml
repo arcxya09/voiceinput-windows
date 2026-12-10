@@ -47,7 +47,7 @@ jobs:
         shell: pwsh
         run: |
           $version = ([xml](Get-Content Directory.Build.props -Raw)).Project.PropertyGroup.Version
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version' }
+          if ($version -notmatch '^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$') { throw 'Invalid release version' }
           "version=$version" >> $env:GITHUB_OUTPUT
           $portable = "artifacts/VoiceInput-Portable-x64-$version.zip"
           $installer = "artifacts/VoiceInput-Setup-$version.exe"

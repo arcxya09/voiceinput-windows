@@ -14,7 +14,7 @@ public sealed class ProviderException(string message, bool retry = false, int re
 public static class BailianProtocol
 {
     public const string Model = "qwen-audio-3.0-asr-flash-streaming";
-    public static byte[] Start(string taskId, AppSettings options, IReadOnlyList<TermData> terms, AsrTuning? tuning = null)
+    public static byte[] Start(string taskId, AppSettings options, IReadOnlyList<TermData> terms, AsrTuning? tuning = null, string? customContext = null)
     {
         // semantic_punctuation_enabled selects sentence segmentation, not punctuation removal.
         // Keep interactive VAD; short-input punctuation is handled after the whole turn completes.
@@ -25,7 +25,8 @@ public static class BailianProtocol
             parameters["speech_noise_threshold"] = threshold;
         }
         if (terms.Count > 0) parameters["vocabulary"] = terms.ToDictionary(t => t.Text, t => t.Weight);
-        object input = options.AsrContext && terms.Count > 0 ? new { context = Context(Lexicon.Context(terms)) } : new { };
+        string resolvedContext = options.AsrContext ? (customContext ?? (terms.Count > 0 ? Lexicon.Context(terms) : "")) : "";
+        object input = resolvedContext.Length > 0 ? new { context = Context(resolvedContext) } : new { };
         return JsonSerializer.SerializeToUtf8Bytes(new { header = new { action = "run-task", task_id = taskId, streaming = "duplex" }, payload = new { task_group = "audio", task = "asr", function = "recognition", model = Model, parameters, input } });
     }
     public static object[] Context(string text) => [new { role = "user", content = new[] { new { type = "input_text", text } } }];
@@ -112,7 +113,7 @@ public sealed class BailianClient : IAsyncDisposable
     public Task StartAsync(AppSettings options, string key, IReadOnlyList<TermData> terms, CancellationToken token)
         => StartPreparedAsync(options, key, Task.FromResult(terms), token);
 
-    public async Task StartPreparedAsync(AppSettings options, string key, Task<IReadOnlyList<TermData>> terms, CancellationToken token, Func<AsrTuning>? resolveTuning = null)
+    public async Task StartPreparedAsync(AppSettings options, string key, Task<IReadOnlyList<TermData>> terms, CancellationToken token, Func<AsrTuning>? resolveTuning = null, Func<IReadOnlyList<TermData>, string?>? resolveContext = null)
     {
         ArgumentNullException.ThrowIfNull(terms);
         Observe(terms);
@@ -144,7 +145,7 @@ public sealed class BailianClient : IAsyncDisposable
             preparing = false;
             startup.Token.ThrowIfCancellationRequested();
             receiveTask = ReceiveLoop();
-            await socket.SendAsync(BailianProtocol.Start(TaskId, options, selected, resolveTuning?.Invoke()).AsMemory(), WebSocketMessageType.Text, true, startup.Token);
+            await socket.SendAsync(BailianProtocol.Start(TaskId, options, selected, resolveTuning?.Invoke(), resolveContext?.Invoke(selected)).AsMemory(), WebSocketMessageType.Text, true, startup.Token);
             sendTask = SendLoop();
             await started.Task.WaitAsync(TimeSpan.FromSeconds(5), startup.Token).ConfigureAwait(false);
         }
@@ -309,7 +310,12 @@ category 只能为人名、机构、地名、专业术语、产品型号、固�
         return JsonSerializer.SerializeToUtf8Bytes(body);
     }
     public Task<string> PolishWholeAsync(WholePolishWork work,string key,string prompt,CancellationToken token)
-        =>CallAsync(PolishRules.ResolvePrompt(prompt)+(work.SmartPunctuationEnabled?"":"\n本轮已关闭短输入省略句末句号：保留原有句末句号，不删除。"),new{current_text=work.Raw,protected_terms=work.ProtectedTerms},false,work.MaxTokens,"polish",key,(int)Math.Max(1,work.Deadline-Environment.TickCount64),token);
+    {
+        object payload = string.IsNullOrEmpty(work.PreviousContext)
+            ? new { current_text = work.Raw, protected_terms = work.ProtectedTerms }
+            : new { current_text = work.Raw, protected_terms = work.ProtectedTerms, previous_text = work.PreviousContext };
+        return CallAsync(PolishRules.ResolvePrompt(prompt)+(work.SmartPunctuationEnabled?"":"\n本轮已关闭短输入省略句末句号：保留原有句末句号，不删除。"),payload,false,work.MaxTokens,"polish",key,(int)Math.Max(1,work.Deadline-Environment.TickCount64),token);
+    }
     public async Task<string> PolishAsync(PolishWork work, string key, CancellationToken token,string? systemPrompt=null)
     {
         string prompt=PolishRules.ResolvePrompt(systemPrompt);
@@ -332,16 +338,16 @@ category 只能为人名、机构、地名、专业术语、产品型号、固�
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.deepseek.com/chat/completions");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key.Trim());
         request.Content = new ByteArrayContent(Request(system, input, json, maxTokens,maxThinking)); request.Content.Headers.ContentType = new("application/json");
-        bool metered = false, sent = false;
+        bool metered = false, responseAccepted = false;
         try
         {
-            sent = true;
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linked.Token).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 int status = (int)response.StatusCode; int retry = (int)Math.Clamp(response.Headers.RetryAfter?.Delta?.TotalMilliseconds ?? 500, 100, 30000);
                 throw new ProviderException(status switch { 401 => "DeepSeek Key 无效，请检查设置。", 402 => "DeepSeek 余额不足。", 403 => "DeepSeek 访问被拒绝。", 429 => "DeepSeek 请求过于频繁。", _ => $"DeepSeek 服务错误（HTTP {status}）。" }, status == 429 || status >= 500, retry);
             }
+            responseAccepted = true;
             using var stream = await response.Content.ReadAsStreamAsync(linked.Token).ConfigureAwait(false); using var bytes = new MemoryStream(); byte[] buffer = new byte[8192];
             int count; while ((count = await stream.ReadAsync(buffer, linked.Token).ConfigureAwait(false)) > 0) { if (bytes.Length + count > 2 * 1024 * 1024) throw new ProviderException("模型响应超过上限。"); bytes.Write(buffer, 0, count); }
             using var doc = JsonDocument.Parse(bytes.ToArray());
@@ -357,7 +363,7 @@ category 只能为人名、机构、地名、专业术语、产品型号、固�
             return content.GetString() ?? "";
         }
         catch (HttpRequestException) { throw new ProviderException("DeepSeek 网络连接失败。", true); }
-        finally { if (sent && !metered) Emit(new(purpose, 0, 0, true, DateTimeOffset.UtcNow)); }
+        finally { if (responseAccepted && !metered) Emit(new(purpose, 0, 0, true, DateTimeOffset.UtcNow)); }
     }
     public void Dispose() => http.Dispose();
 }

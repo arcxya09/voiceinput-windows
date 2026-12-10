@@ -38,7 +38,7 @@ public partial class MainWindow : Window
     public MainWindow(AppController controller)
     {
         this.controller=controller;InitializeComponent();
-        VersionInfo.Text = $"版本 {CurrentVersion.ToString(3)} · Windows x64 · Key 和本地文本通过当前 Windows 用户加密保存。";
+        VersionInfo.Text = $"版本 {DisplayVersion} · Windows x64 · Key 和本地文本通过当前 Windows 用户加密保存。";
         controller.Updated+=snapshot=>Volatile.Write(ref pending,snapshot);
         controller.TermsUpdated += () => UI(() => { if (VocabularyVisible) RefreshTerms(); });
         controller.Level += v => Volatile.Write(ref level, v);
@@ -248,20 +248,34 @@ public partial class MainWindow : Window
         bool learningReady = settings.SaveMemory && settings.AllowLearning && settings.DomainLexiconEnabled && controller.Keys.DeepSeekKey.Length > 0;
         DomainRefreshButton.Content = learningReady ? "更新领域词库" : "设置听写学习";
         string query = TermQuery.Text.Trim();
-        var items = controller.Terms.Where(t => (t.Text.Contains(query, StringComparison.OrdinalIgnoreCase)
-                || t.PredictionHeardForm.Contains(query, StringComparison.OrdinalIgnoreCase)) && (TermFilter.SelectedIndex switch
+        var allTerms = controller.Terms;
+        var items = allTerms.Where(t => (t.Text.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || t.PredictionHeardForm.Contains(query, StringComparison.OrdinalIgnoreCase)
+                || t.Alias.Contains(query, StringComparison.OrdinalIgnoreCase)) && (TermFilter.SelectedIndex switch
                 {
                     1 => t.State == TermState.Enabled,
                     2 => t.State == TermState.Candidate,
                     3 => t.State == TermState.Disabled,
-                    4 => t.Origin == "Predicted" && t.PredictionHeardForm.Length > 0,
+                    4 => (t.Origin == "Predicted" && t.PredictionHeardForm.Length > 0) || t.Origin == "AutoTrial",
+                    5 => !CompiledLexicon.IsTrialSandbox(t) && t.State != TermState.Disabled,
+                    6 => CompiledLexicon.IsTrialSandbox(t),
                     _ => true
                 }))
-            .OrderByDescending(t => t.Pinned).ThenBy(t => t.State).ThenBy(t => t.Text).ToArray();
+            .OrderByDescending(t => t.Pinned).ThenBy(t => CompiledLexicon.IsTrialSandbox(t)).ThenBy(t => t.State).ThenBy(t => t.Text).ToArray();
         var selected=TermsGrid.SelectedItems.Cast<TermData>().Select(t=>t.Id).ToHashSet();
         RefreshGeneratedMatches();TermsGrid.ItemsSource=items;
         foreach(var item in items)if(selected.Contains(item.Id))TermsGrid.SelectedItems.Add(item);
-        RefreshSelectionActions();TermsCount.Text=$"当前显示 {items.Length} 个 · 全局及本项目 {controller.Terms.Count} 个 · 下轮提交 {controller.NextHotwords().Count} 个 · 待确认 {controller.Terms.Count(t=>t.State==TermState.Candidate)} 个 · "+(controller.Settings.DynamicLexicon?"动态排序已开启":"使用手动权重");
+        RefreshSelectionActions();
+        var projectTerms = allTerms.Where(t => t.Scope == CurrentProject).ToArray();
+        int l1Count = projectTerms.Count(t => !CompiledLexicon.IsTrialSandbox(t));
+        int l2Count = projectTerms.Count(CompiledLexicon.IsTrialSandbox);
+        TermsCount.Text=$"显示 {items.Length} 个 · 本项目 L1 核心 {l1Count}/{CompiledLexicon.MaxL1CoreTerms} · L2 试用 {l2Count}/{CompiledLexicon.MaxL2TrialTerms} · 下轮热词 {controller.NextHotwords().Count}/{CompiledLexicon.MaxL0Hotwords} · "+(controller.Settings.DynamicLexicon?"衰减排序开启":"手动权重");
+        if (HabitSummaryText != null)
+        {
+            HabitSummaryText.Text = controller.Settings.AdaptiveLearningEnabled
+                ? "个人习惯画像：" + controller.HabitProfile.SummaryText
+                : "个人习惯画像：无感自适应学习已关闭";
+        }
     }
     private void TermFilter_Changed(object sender,RoutedEventArgs e){if(ready)RefreshTerms();}
     private async void TermAdd_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>{var term=await Dialogs.EditTermAsync(this,new(){Scope=CurrentProject});if(term!=null)await controller.SaveTermAsync(term);});
@@ -294,7 +308,7 @@ public partial class MainWindow : Window
     });
     private async void TermConfirm_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>{foreach(var term in TermsGrid.SelectedItems.Cast<TermData>().ToArray())await controller.SaveTermAsync(term with{State=TermState.Enabled});});
     private async void TermDisable_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>{foreach(var term in TermsGrid.SelectedItems.Cast<TermData>().ToArray())await controller.SaveTermAsync(term with{State=TermState.Disabled});});
-    private async void TermDelete_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>{var selected=TermsGrid.SelectedItems.Cast<TermData>().ToArray();if(selected.Length==0)return;if(!await Dialogs.ConfirmAsync(this,"词库",$"删除选中的 {selected.Length} 个词条？","删除"))return;foreach(var term in selected)await controller.DeleteTermAsync(term);});
+    private async void TermDelete_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>{var selected=TermsGrid.SelectedItems.Cast<TermData>().ToArray();if(selected.Length==0)return;if(!await Dialogs.ConfirmAsync(this,"词库",$"删除并永久屏蔽选中的 {selected.Length} 个词条？（后续自动学习不会再次添加）","删除并屏蔽"))return;foreach(var term in selected)await controller.DeleteTermAsync(term);});
     private async void TermImport_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>
     {
         var file=await PickOpenAsync(".txt",".csv",".json");if(file==null)return;if(new FileInfo(file).Length>5*1024*1024)throw new ArgumentException("导入文件最多 5 MiB。");
@@ -313,7 +327,7 @@ public partial class MainWindow : Window
         HighAccuracyBox.IsChecked=s.HighAccuracyEnabled;
         AdaptiveAsrBox.IsChecked=s.AdaptiveAsrEnabled;
         PolishPromptBox.Text=s.EffectivePolishPrompt;GenerationRequirementBox.Text=s.GenerationRequirement;GenerationCountBox.Text=s.GenerationCount.ToString();GenerationScopeBox.SelectedIndex=s.GenerationGlobal?1:0;
-        PolishBox.IsChecked=s.PolishEnabled;FastDeliveryBox.IsChecked=s.PreferFastDelivery;DirectInputBox.IsChecked=s.DirectInput;PreviousBox.IsChecked=s.PreviousContext;MemoryBox.IsChecked=s.SaveMemory;LearningBox.IsChecked=s.AllowLearning;CorrectionLearningBox.IsChecked=s.LearnCorrections;UseTermsBox.IsChecked=s.UseLexicon;DynamicTermsBox.IsChecked=s.DynamicLexicon;AutoExtractBox.IsChecked=s.AutoExtract;DomainLexiconBox.IsChecked=s.DomainLexiconEnabled;AsrContextBox.IsChecked=s.AsrContext;
+        PolishBox.IsChecked=s.PolishEnabled;FastDeliveryBox.IsChecked=s.PreferFastDelivery;DirectInputBox.IsChecked=s.DirectInput;PreviousBox.IsChecked=s.PreviousContext;MemoryBox.IsChecked=s.SaveMemory;LearningBox.IsChecked=s.AllowLearning;AdaptiveLearningBox.IsChecked=s.AdaptiveLearningEnabled;CorrectionLearningBox.IsChecked=s.LearnCorrections;UseTermsBox.IsChecked=s.UseLexicon;DynamicTermsBox.IsChecked=s.DynamicLexicon;AutoExtractBox.IsChecked=s.AutoExtract;DomainLexiconBox.IsChecked=s.DomainLexiconEnabled;AsrContextBox.IsChecked=s.AsrContext;
         GenerationMaxThinkingBox.IsChecked=s.GenerationMaxThinking;ParagraphBox.IsChecked=s.AutoParagraph;TrayBox.IsChecked=s.CloseToTray;RetentionBox.Text=s.RetentionDays?.ToString()??"";BudgetBox.Text=s.DailyExtractionTokens.ToString();SilenceBox.Text=s.SilenceMs.ToString();HoldBox.Text=s.HoldMs.ToString();MaxHoldBox.Text=s.MaxHoldSeconds.ToString();HotkeyBox.SelectedIndex=s.Hotkey switch{"F8"=>1,"F9"=>2,_=>0};await DevicesRefresh();
     }
     private async Task DevicesRefresh()
@@ -344,7 +358,7 @@ public partial class MainWindow : Window
     private AppSettings ReadSettings()
     {
         int Parse(TextBox box,string name){if(!int.TryParse(box.Text.Trim(),out int value))throw new ArgumentException(name+"应为整数。");return value;}
-        return controller.Settings with{SchemaVersion=4,AutoCheckUpdates=AutoCheckUpdateBox.IsChecked==true,AutoDownloadUpdates=AutoDownloadUpdateBox.IsChecked==true,AutoInstallUpdates=AutoInstallUpdateBox.IsChecked==true,Region=RegionBox.SelectedIndex==0?"cn-beijing":"ap-southeast-1",WorkspaceId=WorkspaceBox.Text.Trim(),LegacyEndpoint=LegacyBox.IsChecked==true,DeviceId=DeviceBox.SelectedValue as string??"",SmartPunctuationEnabled=SmartPunctuationBox.IsChecked==true,HighAccuracyEnabled=HighAccuracyBox.IsChecked==true,AdaptiveAsrEnabled=AdaptiveAsrBox.IsChecked==true,PolishEnabled=PolishBox.IsChecked==true,PreferFastDelivery=FastDeliveryBox.IsChecked==true,DirectInput=DirectInputBox.IsChecked==true,PolishPrompt=PolishRules.ResolvePrompt(PolishPromptBox.Text),GenerationRequirement=GenerationRequirementBox.Text.Trim(),GenerationCount=Parse(GenerationCountBox,"目标词数"),GenerationGlobal=GenerationScopeBox.SelectedIndex==1,GenerationMaxThinking=GenerationMaxThinkingBox.IsChecked==true,PreviousContext=PreviousBox.IsChecked==true,SaveMemory=MemoryBox.IsChecked==true,AllowLearning=LearningBox.IsChecked==true,LearnCorrections=CorrectionLearningBox.IsChecked==true,UseLexicon=UseTermsBox.IsChecked==true,DynamicLexicon=DynamicTermsBox.IsChecked==true,AutoExtract=AutoExtractBox.IsChecked==true,DomainLexiconEnabled=DomainLexiconBox.IsChecked==true,AsrContext=AsrContextBox.IsChecked==true,AutoParagraph=ParagraphBox.IsChecked==true,CloseToTray=TrayBox.IsChecked==true,RetentionDays=string.IsNullOrWhiteSpace(RetentionBox.Text)?null:Parse(RetentionBox,"保留天数"),DailyExtractionTokens=Parse(BudgetBox,"整理预算"),SilenceMs=Parse(SilenceBox,"断句停顿"),HoldMs=Parse(HoldBox,"长按阈值"),MaxHoldSeconds=Parse(MaxHoldBox,"最长按住时间"),Hotkey=HotkeyBox.SelectedIndex switch{1=>"F8",2=>"F9",_=>"RightCtrl"}};
+        return controller.Settings with{SchemaVersion=4,AutoCheckUpdates=AutoCheckUpdateBox.IsChecked==true,AutoDownloadUpdates=AutoDownloadUpdateBox.IsChecked==true,AutoInstallUpdates=AutoInstallUpdateBox.IsChecked==true,Region=RegionBox.SelectedIndex==0?"cn-beijing":"ap-southeast-1",WorkspaceId=WorkspaceBox.Text.Trim(),LegacyEndpoint=LegacyBox.IsChecked==true,DeviceId=DeviceBox.SelectedValue as string??"",SmartPunctuationEnabled=SmartPunctuationBox.IsChecked==true,HighAccuracyEnabled=HighAccuracyBox.IsChecked==true,AdaptiveAsrEnabled=AdaptiveAsrBox.IsChecked==true,PolishEnabled=PolishBox.IsChecked==true,PreferFastDelivery=FastDeliveryBox.IsChecked==true,DirectInput=DirectInputBox.IsChecked==true,PolishPrompt=PolishRules.ResolvePrompt(PolishPromptBox.Text),GenerationRequirement=GenerationRequirementBox.Text.Trim(),GenerationCount=Parse(GenerationCountBox,"目标词数"),GenerationGlobal=GenerationScopeBox.SelectedIndex==1,GenerationMaxThinking=GenerationMaxThinkingBox.IsChecked==true,PreviousContext=PreviousBox.IsChecked==true,SaveMemory=MemoryBox.IsChecked==true,AllowLearning=LearningBox.IsChecked==true,AdaptiveLearningEnabled=AdaptiveLearningBox.IsChecked==true,LearnCorrections=CorrectionLearningBox.IsChecked==true,UseLexicon=UseTermsBox.IsChecked==true,DynamicLexicon=DynamicTermsBox.IsChecked==true,AutoExtract=AutoExtractBox.IsChecked==true,DomainLexiconEnabled=DomainLexiconBox.IsChecked==true,AsrContext=AsrContextBox.IsChecked==true,AutoParagraph=ParagraphBox.IsChecked==true,CloseToTray=TrayBox.IsChecked==true,RetentionDays=string.IsNullOrWhiteSpace(RetentionBox.Text)?null:Parse(RetentionBox,"保留天数"),DailyExtractionTokens=Parse(BudgetBox,"整理预算"),SilenceMs=Parse(SilenceBox,"断句停顿"),HoldMs=Parse(HoldBox,"长按阈值"),MaxHoldSeconds=Parse(MaxHoldBox,"最长按住时间"),Hotkey=HotkeyBox.SelectedIndex switch{1=>"F8",2=>"F9",_=>"RightCtrl"}};
     }
     internal bool SettingsHaveUnsavedChanges()
     {

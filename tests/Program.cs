@@ -367,7 +367,7 @@ await Test("全部历史分页超过五百条、跨项目、来源可追溯且�
         for(int i=0;i<502;i++){var session=new SessionData{ProjectId=i%2==0?"p":"q",AllowLearning=i!=501};var segment=new SegmentData{SessionId=session.Id,TaskId=JsonCodec.Id(),TaskOrder=1,SentenceId=1,RawText="人才盘点需要复核。",FinalText="人才盘点需要复核。",AsrState=AsrState.Confirmed,OutputState=OutputState.Published,SourceRevision=1};await repo.SaveSegmentAsync(session,segment);}
         int calls=0;var worker=new HistoryExtractor(repo,(batch,_)=>{calls++;return Task.FromResult(JsonSerializer.Serialize(new{terms=new[]{new{text="人才盘点",category="专业术语",evidence=new[]{new{source_segment_id=batch[0].Id,evidence_text=batch[0].RawText}}}}}));});
         var result=await worker.RunAsync(null,CancellationToken.None);Assert(result.Completed&&result.Total==502&&result.Scanned==502&&result.SkippedSessions==1&&calls==501&&result.Added==2);
-        var first=(await repo.TermsAsync("p")).Single();Assert(first.Scope=="p"&&first.State==TermState.Candidate&&first.Evidence.Count==251);
+        var first=(await repo.TermsAsync("p")).Single();Assert(first.Scope=="p"&&first.State==TermState.Candidate&&first.Evidence.Count==CompiledLexicon.MaxEvidencePerTerm);
         var again=await worker.RunAsync(null,CancellationToken.None);Assert(again.Completed&&again.Batches==0&&calls==501);
     }
     finally{Directory.Delete(dir,true);}
@@ -470,6 +470,7 @@ await StartupCaptureRegression.RunRepeatedInput(Test);
 await InputCompatibilityRegression.Run(Test);
 await RuntimeLogRegression.Run(Test);
 await ControllerLogRegression.Run(Test);
+await AdaptiveLearningV3Regression.Run(Test);
 Console.WriteLine($"RESULT: {passed} passed; {failed} failed. Interactive desktop, microphone and paid cloud calls were not executed.");
 return failed==0?0:1;
 

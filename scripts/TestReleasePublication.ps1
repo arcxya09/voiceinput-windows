@@ -297,5 +297,61 @@ Test 'Both installer and portable payloads are required in the exact five-asset 
     catch { $failed = $true }
     Assert $failed 'A duplicate installer cannot stand in for the portable package.'
 }
+Test 'Prerelease version publishes as GitHub pre-release with --latest=false while stable keeps --latest' {
+    $previousVersion = $script:Version
+    $alphaDirectory = Join-Path $fixtureDirectory 'alpha'
+    $previousArtifactDirectory = $script:ArtifactDirectory
+    try {
+        $null = New-Item $alphaDirectory -ItemType Directory
+        foreach ($alphaFile in @('VoiceInput-Setup-3.0.0-alpha.1.exe', 'VoiceInput-Portable-x64-3.0.0-alpha.1.zip', 'VoiceInput-Source-3.0.0-alpha.1.zip', 'build-output.log', 'SHA256SUMS.txt')) {
+            [IO.File]::WriteAllText((Join-Path $alphaDirectory $alphaFile), 'offline alpha fixture')
+        }
+        $script:Version = '3.0.0-alpha.1'
+        $script:ArtifactDirectory = $alphaDirectory
+        Set-PublicationFixture
+        $script:remote = $null
+        Mock 'Invoke-GitHubCommand' {
+            param($Arguments)
+            $joined = $Arguments -join ' '
+            $script:commands.Add($joined)
+            if ($Arguments[1] -eq 'create') {
+                $script:remote = [pscustomobject]@{ tag_name = 'v3.0.0-alpha.1'; target_commitish = ('a' * 40); draft = $true; prerelease = $true; assets = @() }
+            }
+            if ($Arguments[1] -eq 'edit') {
+                $script:remote.draft = $false
+                $script:remote.prerelease = ('--prerelease' -in $Arguments)
+            }
+            return 0
+        }
+        Publish-VoiceInputRelease
+        $createCmd = @($script:commands | Where-Object { $_ -like 'release create *' })
+        $editCmd = @($script:commands | Where-Object { $_ -like 'release edit *' })
+        Assert ($createCmd.Count -eq 1 -and $createCmd[0] -like '* --prerelease*') 'Alpha draft creation must carry --prerelease.'
+        Assert ($editCmd.Count -eq 1 -and $editCmd[0] -like '* --draft=false --prerelease --latest=false*') 'Alpha publication must set --prerelease and --latest=false so stable Latest stays untouched.'
+        Assert ($editCmd[0] -notlike '* --latest' -and $editCmd[0] -notlike '* --latest *') 'Alpha publication must never pass --latest.'
+
+        # Also verify channel mismatch rejection if remote prerelease flag is false for an alpha tag.
+        $script:remote = [pscustomobject]@{ tag_name = 'v3.0.0-alpha.1'; target_commitish = ('a' * 40); draft = $false; prerelease = $false; assets = @() }
+        $failed = $false
+        try { Wait-PublishedRelease 'v3.0.0-alpha.1' ('a' * 40) @() '' } catch { $failed = $true }
+        Assert $failed 'Wait-PublishedRelease must reject an alpha tag published without prerelease=true.'
+    }
+    finally {
+        $script:Version = $previousVersion
+        $script:ArtifactDirectory = $previousArtifactDirectory
+    }
+
+    # Confirm stable 2.1.0 continues passing --latest without --prerelease.
+    Set-PublicationFixture
+    Mock 'Invoke-GitHubCommand' {
+        param($Arguments)
+        $script:commands.Add(($Arguments -join ' '))
+        if ($Arguments[1] -eq 'edit') { $script:remote.draft = $false }
+        return 0
+    }
+    Publish-VoiceInputRelease
+    $stableEdit = @($script:commands | Where-Object { $_ -like 'release edit *' })
+    Assert ($stableEdit.Count -eq 1 -and $stableEdit[0] -like '* --draft=false --latest') 'Stable release publication must still pass --latest.'
+}
 Write-Host "RESULT Release: $passed passed; 0 failed. All requests and publication mutations were simulated."
 Remove-Item $fixtureDirectory -Recurse -Force
