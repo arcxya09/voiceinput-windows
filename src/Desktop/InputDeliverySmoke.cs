@@ -83,6 +83,62 @@ internal static class InputDeliverySmoke
         }
     }
 
+    // Real Win32 child HWNDs with an exact Qt window class name or an ANSI window
+    // procedure so production GetClassName / IsWindowUnicode checks execute against
+    // kernel window metadata rather than mocks.
+    private sealed class RawSurface : IDisposable
+    {
+        internal delegate IntPtr RawWndProc(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        internal struct WndClassW { public uint Style; public RawWndProc Proc; public int ClsExtra, WndExtra; public IntPtr Instance, Icon, Cursor, Background; public string? Menu; public string ClassName; }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+        internal struct WndClassA { public uint Style; public RawWndProc Proc; public int ClsExtra, WndExtra; public IntPtr Instance, Icon, Cursor, Background; public string? Menu; public string ClassName; }
+
+        private readonly InputProbe probe;
+        private readonly bool unicode;
+        private readonly RawWndProc proc;
+        internal readonly IntPtr Handle;
+        internal readonly System.Text.StringBuilder Typed = new();
+
+        internal RawSurface(IntPtr parent, InputProbe probe, string className, bool unicode)
+        {
+            this.probe = probe;
+            this.unicode = unicode;
+            proc = WndProc;
+            IntPtr instance = Win32.GetModuleHandle(null);
+            if (unicode)
+            {
+                var wc = new WndClassW { Proc = proc, Instance = instance, ClassName = className };
+                _ = RegisterClassW(ref wc);
+                Handle = CreateWindowExW(0, className, "", 0x40010000, 0, 0, 200, 80, parent, IntPtr.Zero, instance, IntPtr.Zero);
+            }
+            else
+            {
+                var wc = new WndClassA { Proc = proc, Instance = instance, ClassName = className };
+                _ = RegisterClassA(ref wc);
+                Handle = CreateWindowExA(0, className, "", 0x40010000, 0, 0, 200, 80, parent, IntPtr.Zero, instance, IntPtr.Zero);
+            }
+            if (Handle == IntPtr.Zero) throw new InvalidOperationException("Cannot create isolated raw surface " + className);
+        }
+
+        internal void Show(bool visible) => _ = ShowWindow(Handle, visible ? 5 : 0);
+
+        private IntPtr WndProc(IntPtr hwnd, uint msg, IntPtr w, IntPtr l)
+        {
+            var wrapped = Forms.Message.Create(hwnd, unchecked((int)msg), w, l);
+            _ = probe.Observe(wrapped, null);
+            if (msg == 0x0100 && unchecked((int)w.ToInt64()) == 0x56 && (GetKeyState(0x11) & 0x8000) != 0)
+            {
+                Typed.Append(Forms.Clipboard.GetText(Forms.TextDataFormat.UnicodeText));
+                return IntPtr.Zero;
+            }
+            if (msg == 0x0102) { Typed.Append((char)w.ToInt64()); return IntPtr.Zero; }
+            return unicode ? DefWindowProcW(hwnd, msg, w, l) : DefWindowProcA(hwnd, msg, w, l);
+        }
+
+        public void Dispose() { if (Handle != IntPtr.Zero) _ = DestroyWindow(Handle); }
+    }
+
     internal static bool IsTarget(string[] args) => args.Length == 2 && args[0] == TargetArgument
         && int.TryParse(args[1], out int parent) && parent > 0;
 
@@ -96,8 +152,11 @@ internal static class InputDeliverySmoke
         using var custom = new CustomEditor(probe) { Dock = Forms.DockStyle.Fill, Visible = false };
         using var button = new Forms.Button { FlatStyle = Forms.FlatStyle.System, Text = "Command", Visible = false };
         form.Controls.Add(plain); form.Controls.Add(rich); form.Controls.Add(custom); form.Controls.Add(button);
+        using var qtSurface = new RawSurface(form.Handle, probe, "Qt51514QWindowIcon", unicode: true);
+        using var ansiSurface = new RawSurface(form.Handle, probe, "VoiceInputAnsiSurface", unicode: false);
         Forms.TextBoxBase editor = plain;
         bool customActive = false;
+        RawSurface? rawActive = null;
         // Smoke tests run on an isolated Windows desktop. Preserve an initial
         // empty/text clipboard, and refuse richer formats instead of discarding
         // them if somebody launches this fixture on their own desktop.
@@ -129,8 +188,9 @@ internal static class InputDeliverySmoke
         Reply Current(string code = "Ready", string clipboardText = "")
         {
             uint thread = Win32.GetWindowThreadProcessId(form.Handle, out uint process);
-            return new(code, form.Handle.ToInt64(), GetFocus().ToInt64(), thread, process, customActive ? custom.Typed.ToString() : editor.Text,
-                clipboardText, probe.PasteDown, probe.PasteUp, probe.PacketKeys, probe.PasteMessages, probe.DelayedPastes, !customActive && editor.ReadOnly);
+            string currentText = rawActive != null ? rawActive.Typed.ToString() : customActive ? custom.Typed.ToString() : editor.Text;
+            return new(code, form.Handle.ToInt64(), GetFocus().ToInt64(), thread, process, currentText,
+                clipboardText, probe.PasteDown, probe.PasteUp, probe.PacketKeys, probe.PasteMessages, probe.DelayedPastes, rawActive == null && !customActive && editor.ReadOnly);
         }
         void Dispatch(Request request)
         {
@@ -144,13 +204,20 @@ internal static class InputDeliverySmoke
                     probe.Reset(request.DelayPaste);
                     editor = request.Mode == "rich" ? rich : plain;
                     customActive = request.Mode == "custom";
-                    plain.Visible = !customActive && ReferenceEquals(editor, plain); rich.Visible = !customActive && ReferenceEquals(editor, rich);
+                    rawActive = request.Mode == "qt" ? qtSurface : request.Mode == "ansi" ? ansiSurface : null;
+                    qtSurface.Show(ReferenceEquals(rawActive, qtSurface));
+                    ansiSurface.Show(ReferenceEquals(rawActive, ansiSurface));
+                    plain.Visible = rawActive == null && !customActive && ReferenceEquals(editor, plain);
+                    rich.Visible = rawActive == null && !customActive && ReferenceEquals(editor, rich);
                     custom.Visible = customActive;
                     button.Visible = request.Mode == "button";
                     editor.ReadOnly = request.Mode == "readonly";
                     editor.Text = request.Text; editor.Select(request.Start, request.Length);
                     custom.Typed.Clear(); custom.Typed.Append(request.Text);
-                    if (button.Visible) { button.BringToFront(); form.Activate(); button.Focus(); }
+                    qtSurface.Typed.Clear(); qtSurface.Typed.Append(request.Text);
+                    ansiSurface.Typed.Clear(); ansiSurface.Typed.Append(request.Text);
+                    if (rawActive != null) { form.Activate(); form.ActiveControl = null; _ = SetFocus(rawActive.Handle); }
+                    else if (button.Visible) { button.BringToFront(); form.Activate(); button.Focus(); }
                     else if (customActive) { custom.BringToFront(); form.Activate(); custom.Focus(); }
                     else { editor.BringToFront(); form.Activate(); editor.Focus(); }
                     if (request.Mode is "no-focus" or "caret-only")
@@ -522,6 +589,40 @@ internal static class InputDeliverySmoke
                 Require(skipped.State == "Unsupported" && skipped.Accepted == 0 && skipped.Diagnostic == "ControlCharacters"
                     && untouched.Text == "" && NoInput(untouched), "Multi-line direct input must send nothing and defer to paste.");
             }
+            // Qt (VK_PACKET key_recorder punctuation bug) and ANSI custom windows must
+            // send zero packet keys and defer cleanly to atomic whole-text paste.
+            const string fullwidthClauses = "而且说实话，这次就算真被锤死了，估计也就是让颜宁比较丢人。";
+            foreach (var (mode, expectedDiagnostic) in new[] { ("qt", "QtUnicodePacket"), ("ansi", "AnsiWindow") })
+            {
+                const string prefix = "上一句。";
+                var prepared = await Query(new("Prepare", mode, prefix));
+                Require(prepared.Code == "Ready" && prepared.Focus != 0, "The " + mode + " direct-input refusal fixture could not prepare.");
+                uint seedSequence = GetClipboardSequenceNumber();
+                var native = new NativeTarget(new IntPtr(prepared.Window), new IntPtr(prepared.Focus), prepared.Thread, prepared.Process);
+                _ = SetForegroundWindow(native.Window);
+                for (int i = 0; Win32.Observe(native) != RealtimeTranscription.Core.FocusObservation.Stable && i < 50; i++)
+                    await Task.Delay(20, token);
+                var target = new InputTarget(native, "", "");
+                var refused = await TextDelivery.TypeAsync(target, fullwidthClauses, () => !process.HasExited, token);
+                var untouched = await Query(new("Read", Text: ClipboardSeed));
+                Require(refused.State == "Unsupported" && refused.Accepted == 0 && refused.Diagnostic == expectedDiagnostic
+                    && untouched.Text == prefix && untouched.ClipboardText == ClipboardSeed
+                    && GetClipboardSequenceNumber() == seedSequence && NoInput(untouched),
+                    mode + " direct input refusal failed: " + refused.State + " / " + refused.Diagnostic);
+                var pasted = await TextDelivery.SendAsync(target, fullwidthClauses, () => !process.HasExited, token);
+                Require(pasted.State == "PasteSent" && pasted.Accepted == 4,
+                    mode + " fallback paste failed: " + pasted.State + " / " + pasted.Diagnostic);
+                Reply delivered = new("Pending");
+                for (int i = 0; i < 50; i++)
+                {
+                    delivered = await Query(new("Read", Text: fullwidthClauses));
+                    if (delivered.Text == prefix + fullwidthClauses && delivered.PasteUp == 1) break;
+                    await Task.Delay(20, token);
+                }
+                Require(delivered.Text == prefix + fullwidthClauses && delivered.PacketKeys == 0
+                    && delivered.PasteDown == 1 && delivered.PasteUp == 1,
+                    mode + " fallback paste corrupted fullwidth clauses: " + JsonSerializer.Serialize(delivered.Text));
+            }
             var beforeFocusChange = await Query(new("Prepare", Text: "original control"));
             Require(beforeFocusChange.Code == "Ready", "The focus-change fixture could not prepare.");
             var originalNative = new NativeTarget(new IntPtr(beforeFocusChange.Window), new IntPtr(beforeFocusChange.Focus),
@@ -577,4 +678,12 @@ internal static class InputDeliverySmoke
     [DllImport("user32.dll")] private static extern IntPtr GetFocus();
     [DllImport("user32.dll")] private static extern IntPtr SetFocus(IntPtr window);
     [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr window);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern ushort RegisterClassW(ref RawSurface.WndClassW wc);
+    [DllImport("user32.dll", CharSet = CharSet.Ansi)] private static extern ushort RegisterClassA(ref RawSurface.WndClassA wc);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr CreateWindowExW(uint exStyle, string className, string windowName, uint style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll", CharSet = CharSet.Ansi)] private static extern IntPtr CreateWindowExA(uint exStyle, string className, string windowName, uint style, int x, int y, int width, int height, IntPtr parent, IntPtr menu, IntPtr instance, IntPtr param);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr DefWindowProcW(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Ansi)] private static extern IntPtr DefWindowProcA(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
 }

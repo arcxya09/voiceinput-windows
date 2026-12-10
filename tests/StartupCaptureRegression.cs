@@ -388,7 +388,7 @@ static partial class StartupCaptureRegression
     public static async Task RunInputCompatibility(Func<string,Func<Task>,Task> test)
     {
         foreach(string scenario in new[]{"consumed-ctrl","no-focus","missing-focus","restricted-window","initial-child-changed","unavailable-provider","not-editable","read-only","disabled","focus-blip","focus-lost","window-changed","escape",
-            "dictation-only","clipboard-busy","paste-blocked","clipboard-changed","empty","incomplete","no-focus-polish","escape-polish","escape-copy","escape-paste","short-press","audio-gap","audio-fault","startup-audio-fault","activity-key","activity-mouse","activity-wheel","activity-startup","activity-queued","activity-polish","activity-copy","activity-paste","direct-typed","direct-partial","direct-partial-new-copy","direct-disabled"})
+            "dictation-only","clipboard-busy","paste-blocked","clipboard-changed","empty","incomplete","no-focus-polish","escape-polish","escape-copy","escape-paste","short-press","audio-gap","audio-fault","startup-audio-fault","activity-key","activity-mouse","activity-wheel","activity-startup","activity-queued","activity-polish","activity-copy","activity-paste","direct-typed","direct-partial","direct-partial-new-copy","direct-disabled","direct-qt-fallback"})
         await test("2.1.8 生产按住说话："+scenario,async()=>
         {
             TextDelivery.Reset();
@@ -403,6 +403,7 @@ static partial class StartupCaptureRegression
             if(scenario=="disabled")TextDelivery.CaptureCode="Disabled";
             if(scenario is "direct-typed" or "direct-disabled")TextDelivery.DirectMode="Sent";
             if(scenario is "direct-partial" or "direct-partial-new-copy")TextDelivery.DirectMode="Partial";
+            if(scenario=="direct-qt-fallback")TextDelivery.DirectUnsupportedDiagnostic="QtUnicodePacket";
             TextDelivery.ReplaceClipboardDuringDirect=scenario=="direct-partial-new-copy";
             TextDelivery.ClipboardBusy=scenario=="clipboard-busy";
             TextDelivery.BlockPaste=scenario=="paste-blocked";
@@ -416,6 +417,7 @@ static partial class StartupCaptureRegression
             if(scenario=="audio-gap")turn.QualityWarning="麦克风报告音频位置缺口，文字已复制，请核对后手动粘贴。";
             if(scenario=="empty")turn.Socket.FinalText="";
             if(scenario=="incomplete")turn.Socket.IncompleteTail=true;
+            if(scenario=="direct-qt-fallback")turn.Socket.FinalText="而且说实话，这次就算真被锤死了，估计也就是让颜宁比较丢人。";
             if(polished)turn.Socket.FinalText="嗯，这个方案我们先试一下。";
             int polishCalls=0;
             await using var fixture=await Fixture.Create([turn],polished?async(_,token)=>
@@ -567,6 +569,15 @@ static partial class StartupCaptureRegression
                 {
                     var summaries=entries.Select(d=>d.RootElement).Where(e=>e.GetProperty("event").GetString()=="TurnSummary").ToArray();
                     Check(summaries.Length==1&&summaries[0].GetProperty("fields").GetProperty("State").GetString()==expectedState,"最终汇总遗漏或重复。");
+                    if(scenario=="direct-qt-fallback")
+                    {
+                        var directEvents=entries.Select(d=>d.RootElement).Where(e=>e.GetProperty("event").GetString()=="DirectInputCompleted").ToArray();
+                        Check(directEvents.Length==1
+                            &&directEvents[0].GetProperty("fields").GetProperty("State").GetString()=="Unsupported"
+                            &&directEvents[0].GetProperty("fields").GetProperty("Diagnostic").GetString()=="QtUnicodePacket"
+                            &&directEvents[0].GetProperty("fields").GetProperty("AcceptedInputEvents").GetInt32()==0,
+                            "Qt 窗口拒绝 VK_PACKET 时未记录 Unsupported/QtUnicodePacket 或误发送了事件。");
+                    }
                     if(scenario=="activity-polish")Check(!entries.Any(d=>d.RootElement.GetProperty("event").GetString() is "TextProcessingCancelled" or "TextProcessingFailed"),"普通操作仍取消润色。");
                     if(scenario=="escape-polish")Check(entries.Any(d=>d.RootElement.GetProperty("event").GetString()=="TextProcessingCancelled")&&!entries.Any(d=>d.RootElement.GetProperty("event").GetString()=="TextProcessingFailed"),"明确取消仍误记为故障。");
                 }
