@@ -93,6 +93,7 @@ public sealed partial class AppController : IAsyncDisposable
     private bool voiceSeen, polishCircuit;
     private int activePolish;
     private double billedSeconds;
+    private long billedInputTokens, billedOutputTokens;
     private readonly Dictionary<string,SegmentData> failedWrites = [];
     private readonly Dictionary<string,TranscriptEngine> failedSources = [];
     private readonly Dictionary<(string Id,bool PermissionOnly),SessionData> pendingSessions = [];
@@ -313,7 +314,7 @@ public sealed partial class AppController : IAsyncDisposable
                 CancelToken(extraction);NewEngine(new SessionData{Id=turnId,ProjectId=Settings.ProjectId,AllowLearning=Settings.AllowLearning});
                 attempt.ReviewAudio=turnSettings.HighAccuracyEnabled?new AsrReviewBuffer():null;
                 state=CaptureState.Connecting;
-                lastResponse=lastVoice=lastProgress=Environment.TickCount64;voiceSeen=false;billedSeconds=0;
+                lastResponse=lastVoice=lastProgress=Environment.TickCount64;voiceSeen=false;billedSeconds=0;billedInputTokens=billedOutputTokens=0;
                 Status("正在准备麦克风…");
             });
             Stage("CreatingRecognitionClient");
@@ -346,7 +347,7 @@ public sealed partial class AppController : IAsyncDisposable
                 var environment=attempt.EnvironmentAnalysis.Snapshot;
                 var tuning=audioEnvironmentMemory.Select(turnSettings.AdaptiveAsrEnabled,capture.EndpointId,environment,Environment.TickCount64);
                 LogEvent("AsrTuning",turnId:attempt.Id,fields:[("Source",tuning.Source),("Kind",tuning.Kind),
-                    ("SpeechNoiseThreshold",tuning.SpeechNoiseThreshold),("MultiThreshold",tuning.MultiThreshold),
+                    ("SpeechNoiseThreshold",tuning.SpeechNoiseThreshold),
                     ("ObservedMs",environment.DurationMs),("NoiseDbFS",environment.NoiseDb),("ActiveDbFS",environment.ActiveDb),
                     ("ContrastDb",environment.ContrastDb),("ClippedFraction",environment.ClippedFraction)]);
                 return tuning;
@@ -467,6 +468,8 @@ public sealed partial class AppController : IAsyncDisposable
             }
         }
         if(e.Duration.HasValue)billedSeconds=Math.Max(billedSeconds,e.Duration.Value);
+        if(e.InputTokens.HasValue)billedInputTokens=Math.Max(billedInputTokens,e.InputTokens.Value);
+        if(e.OutputTokens.HasValue)billedOutputTokens=Math.Max(billedOutputTokens,e.OutputTokens.Value);
         if(e.Event=="connection-failed"){LogEvent("RecognitionFailed",fields:[("Reason","ConnectionFailed")]);SetDiagnostic("AsrFailed",detail:e.Error);FailCapture(e.Error);_=StopAsync(true);return;}
         if(e.Event=="task-finished"){engine.SealTask(e.TaskId);Notify();return;}
         if(e.Event!="result-generated"||e.Heartbeat)return;
@@ -555,7 +558,7 @@ public sealed partial class AppController : IAsyncDisposable
                 Status(captureFailure??(gap.Length>0?gap:engine?.Pending>0?"录音已结束，正在完成剩余润色…":requestedPause?"已停止采集，确认文字已保留。":"本次录音已完成。"));
             });
             }
-            if(gate&&task!=null&&billedSeconds>0){_=RecordUsage(new("asr",0,0,false,DateTimeOffset.UtcNow,billedSeconds));billedSeconds=0;}
+            if(gate&&task!=null&&(billedSeconds>0||billedInputTokens>0||billedOutputTokens>0)){_=RecordUsage(new("asr",billedInputTokens,billedOutputTokens,false,DateTimeOffset.UtcNow,billedSeconds));billedSeconds=0;billedInputTokens=billedOutputTokens=0;}
             completed=gate;
             if(task!=null&&captureAttempt is {} reviewedAttempt)
             {

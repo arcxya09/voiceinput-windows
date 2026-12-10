@@ -7,8 +7,16 @@ using RealtimeTranscription.Infrastructure;
 
 static partial class StartupCaptureRegression
 {
-    private static HttpResponseMessage ReviewReply(string text) => new(HttpStatusCode.OK)
-    { Content = new StringContent(JsonSerializer.Serialize(new { output = new { text, sentence = new { text = "只有最后一句" } }, usage = new { duration = 1.2 } })) };
+    private static HttpResponseMessage ReviewReply(string text, bool includeDuration = true) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(JsonSerializer.Serialize(new
+        {
+            output = new { text, sentence = new { text = "只有最后一句" } },
+            usage = includeDuration
+                ? (object)new { duration = 1.2, input_tokens = 48, output_tokens = 13, total_tokens = 61 }
+                : new { input_tokens = 52, output_tokens = 11, total_tokens = 63 }
+        }))
+    };
     private static async Task<string> PrepareReview(Fixture f, Turn turn)
     {
         await f.App.SaveSettingsAsync(f.App.Settings with { HighAccuracyEnabled = true }, f.App.Keys);
@@ -70,7 +78,7 @@ static partial class StartupCaptureRegression
             {
                 Check(request.Headers.Authorization?.Parameter == "TEST" && request.Headers.GetValues("X-DashScope-SSE").Single() == "disable", "请求头错误");
                 using var doc = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token)); var root = doc.RootElement;
-                Check(root.GetProperty("model").GetString() == AsrReviewClient.Model, "模型错误");
+                Check(root.GetProperty("model").GetString() == "qwen-audio-3.1-asr-flash" && AsrReviewClient.Model == "qwen-audio-3.1-asr-flash", "模型错误");
                 var p = root.GetProperty("parameters"); Check(p.GetProperty("sample_rate").GetString() == "16000" && p.GetProperty("vocabulary").GetProperty("发射度").GetInt32() == 3, "参数错误");
                 var messages = root.GetProperty("input").GetProperty("messages");
                 Check(messages.GetArrayLength() == 2 && JsonCodec.Count(messages[0].GetProperty("content")[0].GetProperty("text").GetString()!) <= 400, "上下文过长");
@@ -80,7 +88,10 @@ static partial class StartupCaptureRegression
             }));
             var result = await client.RecognizeAsync(new() { LegacyEndpoint = true, AsrContext = true }, "TEST", wav,
                 [new("发射度", 3), new(new string('词', 500), 1)], CancellationToken.None);
-            Check(result.Text == "第一句。第二句。" && result.Duration == 1.2, "误用了最后一句或用量丢失");
+            Check(result.Text == "第一句。第二句。" && result.Duration == 1.2 && result.InputTokens == 48 && result.OutputTokens == 13, "误用了最后一句或 Token/时长用量丢失");
+            using var tokenOnlyClient = new AsrReviewClient(new RegressionHandler((_, _) => Task.FromResult(ReviewReply("仅Token计费。", includeDuration: false))));
+            var tokenOnly = await tokenOnlyClient.RecognizeAsync(new() { LegacyEndpoint = true }, "TEST", wav, [], CancellationToken.None);
+            Check(tokenOnly.Duration == null && tokenOnly.InputTokens == 52 && tokenOnly.OutputTokens == 11, "无 duration 响应解析失败");
         });
         await test("高精度：复核结果只发布一次，原始流式结果不重复学习，保存重载一致", async () =>
         {
@@ -98,6 +109,11 @@ static partial class StartupCaptureRegression
             Check(snapshot.Segments.Count(s => s.OutputState == OutputState.Published) == 1 && snapshot.Segments.Count(s => s.SupersededByAsrReview) == 1, "重复正文");
             Check(TranscriptComparison.Original(snapshot.Segments) == "核天体物理实验。", "对照正文重复");
             await f.App.Repository.BarrierAsync();
+            var usageRows = await f.App.Repository.UsageAsync();
+            var asrUsage = usageRows.Single(u => u.Purpose == "asr");
+            var reviewUsage = usageRows.Single(u => u.Purpose == "asr_review");
+            Check(!asrUsage.Unknown && asrUsage.InputTokens == 80 && asrUsage.OutputTokens == 8 && Math.Abs(asrUsage.AudioSeconds - 1.0) < 1e-6, "实时 ASR 3.1 最终累计 Token 用量记录错误");
+            Check(!reviewUsage.Unknown && reviewUsage.InputTokens == 48 && reviewUsage.OutputTokens == 13 && Math.Abs(reviewUsage.AudioSeconds - 1.2) < 1e-6, "整段复核 3.1 Token 用量记录错误");
             var saved = (await f.App.Repository.LoadSessionAsync(id))!;
             Check(!(await f.App.Repository.TermsAsync("default")).Any(t => t.Text == "完整结果"), "被替代原文的旧证据未清理");
             Check(ExtractionPlanner.Pending(saved.Session, saved.Segments).All(s => !s.Segment.SupersededByAsrReview), "学习了已替代的流式原文");
@@ -118,6 +134,16 @@ static partial class StartupCaptureRegression
             string id = await PrepareReview(f, turn); await f.App.FinishCurrentAsync(id, forDelivery: true);
             var snapshot = await f.App.SnapshotAsync();
             Check(snapshot.Session!.AsrReviewState == "Fallback" && snapshot.Segments.Single().RawText == turn.Socket.FinalText, "异常丢弃了实时结果");
+            if (scenario == "http")
+            {
+                await f.App.SaveSettingsAsync(f.App.Settings with { SaveMemory = true }, f.App.Keys);
+                var second = new Turn();
+                await using var f2 = await Fixture.Create([second], (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)));
+                await f2.App.SaveSettingsAsync(f2.App.Settings with { SaveMemory = true }, f2.App.Keys);
+                string id2 = await PrepareReview(f2, second); await f2.App.FinishCurrentAsync(id2, forDelivery: true);
+                await f2.App.Repository.BarrierAsync();
+                Check((await f2.App.Repository.UsageAsync()).Single(u => u.Purpose == "asr_review").Unknown, "复核请求失败未标记未知用量");
+            }
         });
         foreach (string scenario in new[] { "timeout", "cancel", "expedite", "edit", "next-turn" })
         await test("高精度：忽略取消的迟到结果不覆盖 " + scenario, async () =>

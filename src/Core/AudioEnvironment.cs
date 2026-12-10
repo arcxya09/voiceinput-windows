@@ -12,7 +12,7 @@ public sealed record AudioEnvironment(int Frames, double NoiseDb, double ActiveD
     public float ActivityThreshold => (float)Math.Clamp(Math.Pow(10, (NoiseDb + 8) / 20), .0005, .03);
 }
 
-public sealed record AsrTuning(double? SpeechNoiseThreshold = null, bool MultiThreshold = false,
+public sealed record AsrTuning(double? SpeechNoiseThreshold = null,
     string Source = "Default", string Kind = "Insufficient");
 
 /// <summary>Observes unchanged 16 kHz mono PCM16 in fixed 20 ms windows, capped at the latest 8 seconds.</summary>
@@ -86,9 +86,9 @@ public sealed class AudioEnvironmentMemory
         if(!current.Usable)return new(Kind:current.Kind);
         return current.Kind switch
         {
-            "QuietSpeech"=>new(-.1,false,source,current.Kind),
-            "Noisy"=>new(.1,true,source,current.Kind),
-            _=>new(null,false,source,current.Kind)
+            "QuietSpeech"=>new(-.1,source,current.Kind),
+            "Noisy"=>new(.1,source,current.Kind),
+            _=>new(null,source,current.Kind)
         };
         }
     }

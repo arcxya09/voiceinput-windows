@@ -75,7 +75,11 @@ public sealed partial class AppController
                 reviewCancellation = null;
                 if (request is { IsCompleted: false }) _ = ObserveLateReviewAsync(request, turnId);
                 else if (request?.IsFaulted == true) _ = request.Exception;
-                if (sent) _ = RecordUsage(new("asr_review", 0, 0, result?.Duration == null, DateTimeOffset.UtcNow, result?.Duration ?? 0));
+                if (sent)
+                {
+                    bool knownUsage = result != null && ((result.InputTokens != null && result.OutputTokens != null) || result.Duration != null);
+                    _ = RecordUsage(new("asr_review", result?.InputTokens ?? 0, result?.OutputTokens ?? 0, !knownUsage, DateTimeOffset.UtcNow, result?.Duration ?? 0));
+                }
                 await OnActor(() =>
                 {
                     var source = prepared.Source;

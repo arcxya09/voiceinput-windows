@@ -13,12 +13,12 @@ public sealed class ProviderException(string message, bool retry = false, int re
 
 public static class BailianProtocol
 {
-    public const string Model = "qwen-audio-3.0-asr-flash-streaming";
+    public const string Model = "qwen-audio-3.1-asr-flash-message";
     public static byte[] Start(string taskId, AppSettings options, IReadOnlyList<TermData> terms, AsrTuning? tuning = null, string? customContext = null)
     {
-        // semantic_punctuation_enabled selects sentence segmentation, not punctuation removal.
-        // Keep interactive VAD; short-input punctuation is handled after the whole turn completes.
-        var parameters = new Dictionary<string, object> { ["format"] = "pcm", ["sample_rate"] = 16000, ["language_hints"] = new[] { "zh", "en" }, ["semantic_punctuation_enabled"] = false, ["max_sentence_silence"] = options.SilenceMs, ["multi_threshold_mode_enabled"] = options.AdaptiveAsrEnabled && tuning?.MultiThreshold == true, ["heartbeat"] = true };
+        // qwen-audio-3.1-asr-flash-message defaults intermediate_result_enabled to false;
+        // enable it explicitly for live preview while keeping interactive VAD segmentation.
+        var parameters = new Dictionary<string, object> { ["format"] = "pcm", ["sample_rate"] = 16000, ["language_hints"] = new[] { "zh", "en" }, ["intermediate_result_enabled"] = true, ["max_sentence_silence"] = options.SilenceMs, ["heartbeat"] = true };
         if (options.AdaptiveAsrEnabled && tuning?.SpeechNoiseThreshold is double threshold)
         {
             if (!double.IsFinite(threshold) || threshold is < -1 or > 1) throw new ArgumentOutOfRangeException(nameof(tuning));
@@ -32,28 +32,51 @@ public static class BailianProtocol
     public static object[] Context(string text) => [new { role = "user", content = new[] { new { type = "input_text", text } } }];
     public static byte[] Finish(string taskId) => JsonSerializer.SerializeToUtf8Bytes(new { header = new { action = "finish-task", task_id = taskId, streaming = "duplex" }, payload = new { input = new { } } });
     public static byte[] Continue(string taskId, string context) => JsonSerializer.SerializeToUtf8Bytes(new { header = new { action = "continue-task", task_id = taskId, streaming = "duplex" }, payload = new { input = new { context = Context(context) } } });
+    internal static void ReadUsage(JsonElement parent, out double? duration, out long? inputTokens, out long? outputTokens)
+    {
+        duration = null; inputTokens = null; outputTokens = null;
+        if (!parent.TryGetProperty("usage", out var usage) || usage.ValueKind != JsonValueKind.Object) return;
+        if (usage.TryGetProperty("duration", out var d) && d.ValueKind == JsonValueKind.Number
+            && d.TryGetDouble(out var seconds) && double.IsFinite(seconds) && seconds >= 0)
+            duration = seconds;
+        if (usage.TryGetProperty("input_tokens", out var i) && i.ValueKind == JsonValueKind.Number
+            && i.TryGetInt64(out var input) && input >= 0)
+            inputTokens = input;
+        if (usage.TryGetProperty("output_tokens", out var o) && o.ValueKind == JsonValueKind.Number
+            && o.TryGetInt64(out var output) && output >= 0)
+            outputTokens = output;
+    }
     public static AsrEvent Parse(ReadOnlyMemory<byte> utf8)
     {
         using var doc = JsonDocument.Parse(utf8, new JsonDocumentOptions { MaxDepth = 40 });
         var root = doc.RootElement; var header = root.GetProperty("header");
         string name = header.GetProperty("event").GetString() ?? throw new FormatException("事件名缺失。");
         string taskId = header.GetProperty("task_id").GetString() ?? throw new FormatException("任务 ID 缺失。");
-        if (name != "result-generated") return new(name, taskId, Error: name == "task-failed" ? FailureText(header) : "");
-        var payload = root.GetProperty("payload");
-        // Intermediate results and heartbeats normally contain usage:null.
+        // Intermediate results and heartbeats may contain usage:null; task-finished carries final cumulative usage.
         // Metering is optional: it must never interrupt recognition or imply zero cost.
-        double? duration = payload.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object
-            && usage.TryGetProperty("duration", out var d) && d.ValueKind == JsonValueKind.Number
-            && d.TryGetDouble(out var seconds) && double.IsFinite(seconds) && seconds >= 0 ? seconds : null;
+        double? duration = null; long? inputTokens = null, outputTokens = null;
+        bool hasPayload = root.TryGetProperty("payload", out var payload) && payload.ValueKind == JsonValueKind.Object;
+        if (hasPayload) ReadUsage(payload, out duration, out inputTokens, out outputTokens);
+        if (name != "result-generated")
+            return new(name, taskId, Duration: duration, Error: name == "task-failed" ? FailureText(header) : "", InputTokens: inputTokens, OutputTokens: outputTokens);
+        if (!hasPayload) throw new KeyNotFoundException("payload");
         var sentence = payload.GetProperty("output").GetProperty("sentence");
         int id = sentence.GetProperty("sentence_id").GetInt32();
         bool heartbeat = id == 0 || (sentence.TryGetProperty("heartbeat", out var hb) && hb.ValueKind == JsonValueKind.True);
-        if (heartbeat) return new(name, taskId, Heartbeat: true, Duration: duration);
+        if (heartbeat) return new(name, taskId, Heartbeat: true, Duration: duration, InputTokens: inputTokens, OutputTokens: outputTokens);
         bool knownBegin = sentence.TryGetProperty("begin_time", out var begin) && begin.ValueKind == JsonValueKind.Number && begin.TryGetInt64(out var b) && b >= 0;
         long beginMs = knownBegin ? begin.GetInt64() : 0;
-        return new(name, taskId, id, sentence.GetProperty("text").GetString() ?? "", sentence.GetProperty("sentence_end").GetBoolean(), false,
+        bool isSentenceBegin = sentence.TryGetProperty("sentence_begin", out var sb) && sb.ValueKind == JsonValueKind.True;
+        string text = sentence.TryGetProperty("text", out var textProp)
+            ? (textProp.ValueKind == JsonValueKind.Null ? "" : textProp.GetString() ?? "")
+            : (isSentenceBegin ? "" : throw new KeyNotFoundException("text"));
+        bool sentenceEnd = sentence.TryGetProperty("sentence_end", out var seProp)
+            ? seProp.GetBoolean()
+            : (isSentenceBegin ? false : throw new KeyNotFoundException("sentence_end"));
+        return new(name, taskId, id, text, sentenceEnd, false,
             beginMs,
-            sentence.TryGetProperty("end_time", out var end) && end.ValueKind == JsonValueKind.Number && end.TryGetInt64(out var e) && e >= 0 ? e : null, duration, BeginTimeKnown: knownBegin);
+            sentence.TryGetProperty("end_time", out var end) && end.ValueKind == JsonValueKind.Number && end.TryGetInt64(out var e) && e >= 0 ? e : null,
+            duration, BeginTimeKnown: knownBegin, InputTokens: inputTokens, OutputTokens: outputTokens);
     }
     private static string FailureText(JsonElement header)
     {
