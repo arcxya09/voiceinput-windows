@@ -10,7 +10,7 @@ public partial class MainWindow
     private int correctionRefresh;
     private async Task RefreshCorrections()
     {
-        if(CorrectionsGrid==null||shuttingDown)return;
+        if(CorrectionsGrid==null||IsShuttingDown)return;
         if(!controller.MemoryAvailable)
         {
             ++correctionRefresh;CorrectionsGrid.ItemsSource=Array.Empty<CorrectionCandidate>();
@@ -19,7 +19,7 @@ public partial class MainWindow
         }
         int serial=++correctionRefresh;string project=CurrentProject;string? selection=(CorrectionsGrid.SelectedItem as CorrectionCandidate)?.Id;
         var all=await controller.Repository.CorrectionsAsync(project);
-        if(serial!=correctionRefresh||CurrentProject!=project||shuttingDown)return;
+        if(serial!=correctionRefresh||CurrentProject!=project||IsShuttingDown)return;
         int filter=CorrectionFilter.SelectedIndex;string search=CorrectionQuery.Text.Trim();
         var rows=all.Where(c=>(filter==3||(filter==0&&c.State==CorrectionState.Pending)||(filter==1&&c.State==CorrectionState.Learned)||(filter==2&&c.State==CorrectionState.Ignored))
             &&(c.Original.Contains(search,StringComparison.OrdinalIgnoreCase)||c.Corrected.Contains(search,StringComparison.OrdinalIgnoreCase)||c.LearnedText.Contains(search,StringComparison.OrdinalIgnoreCase))).ToArray();
@@ -36,7 +36,7 @@ public partial class MainWindow
         EnsureIdle();if(CorrectionsGrid.SelectedItem is not CorrectionCandidate candidate)throw new InvalidOperationException("请先选择一条纠错记录。");
         correctionBusy=true;CorrectionActions.IsEnabled=false;
         try{await action(candidate);}
-        finally{correctionBusy=false;CorrectionActions.IsEnabled=true;await RefreshCorrections();}
+        finally{correctionBusy=false;if(!IsShuttingDown){CorrectionActions.IsEnabled=true;await RefreshCorrections();}}
     }
     private async void CorrectionLearn_Click(object sender,RoutedEventArgs e)=>await Safe(async()=>
     {

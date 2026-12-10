@@ -1,22 +1,27 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using RealtimeTranscription.Core;
 
 namespace RealtimeTranscription.Desktop;
 
 public partial class App : Microsoft.UI.Xaml.Application
 {
+    internal static ShutdownExceptionGuard ShutdownGuard { get; } = new();
     public MainWindow? MainWindow { get; private set; }
-    private bool showingError;
 
     public App()
     {
         InitializeComponent();
-        UnhandledException += async (_, args) =>
-        {
-            args.Handled = true;
-            Program.Log?.Write("Application","UnhandledUiException",exception:args.Exception);
-            await ShowErrorAsync("操作遇到错误。已显示的正文可以继续复制或导出。", "语音输入法");
-        };
+        UnhandledException += OnUnhandledUiException;
+    }
+
+    private void OnUnhandledUiException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs args)
+    {
+        try { args.Handled = true; } catch { }
+        _ = ShutdownGuard.HandleUnhandledAsync(
+            args.Exception,
+            static (eventName, exception) => Program.Log?.Write("Application", eventName, exception: exception),
+            () => ShowErrorCoreAsync("操作遇到错误。已显示的正文可以继续复制或导出。", "语音输入法"));
     }
 
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
@@ -25,12 +30,14 @@ public partial class App : Microsoft.UI.Xaml.Application
         if (DesktopSmoke.IsSmoke(commandLine))
         {
             Environment.ExitCode = await DesktopSmoke.RunAsync(commandLine);
+            ShutdownGuard.BeginShutdown();
             Exit();
             return;
         }
         if (StartupServiceSmoke.IsStartupSmoke(commandLine))
         {
             Environment.ExitCode = await StartupServiceSmoke.RunStartupAsync(commandLine);
+            ShutdownGuard.BeginShutdown();
             Exit();
             return;
         }
@@ -51,7 +58,8 @@ public partial class App : Microsoft.UI.Xaml.Application
             controller.Log.Write("Application","ControllerInitializationFailed",exception:error);
             startupError = "配置载入未完成，请检查设置。本地数据已保留。";
         }
-        if (!Program.IsStartupLaunch && startupError != null) await ShowErrorAsync(startupError, "启动");
+        if (!Program.IsStartupLaunch && startupError != null)
+            await ShutdownGuard.TryShowErrorAsync(() => ShowErrorCoreAsync(startupError, "启动"));
         MainWindow.Ready();
         if (Program.IsStartupLaunch && startupError != null) MainWindow.NotifyStartupError(startupError);
     }
@@ -63,15 +71,15 @@ public partial class App : Microsoft.UI.Xaml.Application
         return window;
     }
 
-    private async Task ShowErrorAsync(string message, string title)
+    private async Task ShowErrorCoreAsync(string message, string title)
     {
-        if (showingError || MainWindow?.Content is not FrameworkElement root || root.XamlRoot == null) return;
-        showingError = true;
+        if (ShutdownGuard.IsShuttingDown) return;
         try
         {
-            await Dialogs.MessageAsync(MainWindow, title, message);
+            if (MainWindow is not { IsShuttingDown: false } window) return;
+            if (window.Content is not FrameworkElement { XamlRoot: not null }) return;
+            await Dialogs.MessageAsync(window, title, message);
         }
         catch { /* A closing window cannot host another dialog. */ }
-        finally { showingError = false; }
     }
 }

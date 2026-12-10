@@ -35,8 +35,8 @@ public partial class MainWindow
             PromptResultBox.Text=result.Text;
             PromptTestStatus.Text=result.Accepted?"试用完成："+result.Reason+"。":"试用完成，已保留原文："+result.Reason+"。";
         }
-        catch{PromptTestStatus.Text="试用未完成，请查看错误提示。";throw;}
-        finally{promptPreviewCancel.Dispose();promptPreviewCancel=null;testingPrompt=false;PromptEditorPanel.IsEnabled=true;}
+        catch{if(!IsShuttingDown)PromptTestStatus.Text="试用未完成，请查看错误提示。";throw;}
+        finally{promptPreviewCancel?.Dispose();promptPreviewCancel=null;testingPrompt=false;if(!IsShuttingDown)PromptEditorPanel.IsEnabled=true;}
     });
 
     private void SetGeneratedRows(IReadOnlyList<TermData> terms)
@@ -88,12 +88,15 @@ public partial class MainWindow
             SetGeneratedRows(result.Terms);GenerationProgressBar.Value=result.Terms.Count;
             GenerationStatus.Text=result.Note+(result.Rejected>0?$" 已过滤 {result.Rejected} 个重复或无效结果。":"");
         }
-        catch{GenerationStatus.Text="生成未完成，已显示的词条仍可检查和导入。";throw;}
+        catch{if(!IsShuttingDown)GenerationStatus.Text="生成未完成，已显示的词条仍可检查和导入。";throw;}
         finally
         {
-            generationCancel.Dispose();generationCancel=null;generatingTerms=false;
-            GenerateTermsButton.IsEnabled=true;CancelGenerationButton.IsEnabled=false;GenerationRequestPanel.IsEnabled=true;GeneratedTermsGrid.IsEnabled=true;
-            GeneratedSelectAllButton.IsEnabled=GeneratedSelectNoneButton.IsEnabled=true;GenerationProgressBar.IsIndeterminate=false;RefreshGeneratedSelection();
+            generationCancel?.Dispose();generationCancel=null;generatingTerms=false;
+            if(!IsShuttingDown)
+            {
+                GenerateTermsButton.IsEnabled=true;CancelGenerationButton.IsEnabled=false;GenerationRequestPanel.IsEnabled=true;GeneratedTermsGrid.IsEnabled=true;
+                GeneratedSelectAllButton.IsEnabled=GeneratedSelectNoneButton.IsEnabled=true;GenerationProgressBar.IsIndeterminate=false;RefreshGeneratedSelection();
+            }
         }
     });
     private void CancelGeneration_Click(object sender,RoutedEventArgs e)
@@ -116,8 +119,11 @@ public partial class MainWindow
         finally
         {
             importingGenerated=false;
-            GeneratedTermsGrid.IsEnabled=GeneratedSelectAllButton.IsEnabled=GeneratedSelectNoneButton.IsEnabled=GeneratedEnableBox.IsEnabled=GenerationRequestPanel.IsEnabled=true;
-            RefreshGeneratedSelection();
+            if(!IsShuttingDown)
+            {
+                GeneratedTermsGrid.IsEnabled=GeneratedSelectAllButton.IsEnabled=GeneratedSelectNoneButton.IsEnabled=GeneratedEnableBox.IsEnabled=GenerationRequestPanel.IsEnabled=true;
+                RefreshGeneratedSelection();
+            }
         }
     });
     private async void ExtractAllHistory_Click(object sender,RoutedEventArgs e)=>await Safe(async()=>
@@ -142,8 +148,12 @@ public partial class MainWindow
         }
         finally
         {
-            extractingHistory=false;AllHistoryButton.IsEnabled=HistoryExtractAllButton.IsEnabled=true;
-            CancelHistoryButton.IsEnabled=HistoryCancelButton.IsEnabled=false;HistoryExtractionProgressBar.IsIndeterminate=false;
+            extractingHistory=false;
+            if(!IsShuttingDown)
+            {
+                AllHistoryButton.IsEnabled=HistoryExtractAllButton.IsEnabled=true;
+                CancelHistoryButton.IsEnabled=HistoryCancelButton.IsEnabled=false;HistoryExtractionProgressBar.IsIndeterminate=false;
+            }
         }
     });
     private void CancelHistory_Click(object sender,RoutedEventArgs e)

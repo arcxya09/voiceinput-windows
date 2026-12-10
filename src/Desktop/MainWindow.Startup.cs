@@ -126,10 +126,15 @@ public partial class MainWindow
     internal bool StartupSmokeTrayVisible => tray?.Visible == true;
     internal void CleanupStartupSmokeUi()
     {
-        closed = true;
+        Volatile.Write(ref shuttingDown, true);
+        Volatile.Write(ref closed, true);
+        App.ShutdownGuard.BeginShutdown();
         render.Stop();
         Microsoft.Win32.SystemEvents.PowerModeChanged -= PowerChanged;
         Microsoft.Win32.SystemEvents.SessionSwitch -= SessionChanged;
-        tray?.Dispose(); trayMenu?.Dispose(); trayIcon?.Dispose(); overlay.Close();
+        try { tray?.Dispose(); } catch { }
+        try { trayMenu?.Dispose(); } catch { }
+        try { trayIcon?.Dispose(); } catch { }
+        try { overlay.Close(); } catch { }
     }
 }

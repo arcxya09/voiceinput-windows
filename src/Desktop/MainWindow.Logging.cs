@@ -8,7 +8,7 @@ public partial class MainWindow
     private CancellationTokenSource? exportCancellation;
     private void RefreshLogStatus()
     {
-        if(LogStatusText==null)return;
+        if(IsShuttingDown||LogStatusText==null)return;
         var log=controller.Log;
         string status = log.LastError is {} error
             ? $"日志写入遇到问题：{error}。可尝试导出已保存的日志。"
