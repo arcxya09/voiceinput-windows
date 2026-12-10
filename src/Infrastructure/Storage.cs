@@ -23,12 +23,32 @@ public sealed class SettingsStore(string folder, IProtector protector)
     public AppSettings Load()
     {
         Directory.CreateDirectory(folder);
-        if (!File.Exists(FilePath("settings.json"))) return new();
-        var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllBytes(FilePath("settings.json")), JsonCodec.Options)
+        string path = FilePath("settings.json");
+        if (!File.Exists(path)) return new();
+        byte[] raw = File.ReadAllBytes(path);
+        var loaded = JsonSerializer.Deserialize<AppSettings>(raw, JsonCodec.Options)
             ?? throw new InvalidDataException("设置文件未包含有效配置。");
-        loaded=loaded.SchemaVersion < 3 ? loaded with { SchemaVersion=3, Hotkey="RightCtrl" } : loaded;
-        if(loaded.SchemaVersion<4)loaded=loaded with{SchemaVersion=4,MaxHoldSeconds=loaded.MaxHoldSeconds==120?600:loaded.MaxHoldSeconds,SilenceMs=loaded.SilenceMs==800?2500:loaded.SilenceMs};
-        return loaded with{PolishPrompt=PolishRules.ResolvePrompt(loaded.PolishPrompt)};
+        int schema = HasExplicitSchemaVersion(raw) ? loaded.SchemaVersion : 0;
+        if (schema < 3) loaded = loaded with { SchemaVersion = 3, Hotkey = "RightCtrl" };
+        if (schema < 4) loaded = loaded with { SchemaVersion = 4, MaxHoldSeconds = loaded.MaxHoldSeconds == 120 ? 600 : loaded.MaxHoldSeconds, SilenceMs = loaded.SilenceMs == 800 ? 2500 : loaded.SilenceMs };
+        if (schema < 5)
+            loaded = loaded with
+            {
+                SchemaVersion = AppSettings.CurrentSchemaVersion,
+                SmartPunctuationEnabled = false,
+                PolishEnabled = false,
+                PreferFastDelivery = false
+            };
+        return loaded with { PolishPrompt = PolishRules.ResolvePrompt(loaded.PolishPrompt) };
+    }
+    private static bool HasExplicitSchemaVersion(byte[] utf8Json)
+    {
+        using var doc = JsonDocument.Parse(utf8Json);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object) return false;
+        foreach (var property in doc.RootElement.EnumerateObject())
+            if (string.Equals(property.Name, "schemaVersion", StringComparison.OrdinalIgnoreCase) && property.Value.ValueKind == JsonValueKind.Number)
+                return true;
+        return false;
     }
     public Credentials LoadCredentials()
     {

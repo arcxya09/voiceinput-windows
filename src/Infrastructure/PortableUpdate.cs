@@ -120,8 +120,9 @@ public static class PortableUpdate
     }
 
     /// <summary>Removes staged packages, leftover backups and downloads no newer than <paramref name="current"/> once the updated copy is running.</summary>
-    public static void Cleanup(string directory, string? root, Version? current = null)
+    public static void Cleanup(string directory, string? root, Version? current = null, bool currentIsPrerelease = false)
     {
+        var baseline = current == null ? null : new Version(current.Major, current.Minor, Math.Max(0, current.Build));
         if (Directory.Exists(directory))
         {
             foreach (string path in Directory.EnumerateDirectories(directory, StagingPrefix + "*")) DeleteDirectory(path);
@@ -129,9 +130,10 @@ public static class PortableUpdate
             {
                 string name = Path.GetFileName(path);
                 // Interrupted downloads, and packages for this version or older, are never used again.
-                var package = System.Text.RegularExpressions.Regex.Match(name, @"^VoiceInput-(?:Setup-|Portable-x64-)(\d+\.\d+\.\d+)\.(?:exe|zip)$");
+                var package = System.Text.RegularExpressions.Regex.Match(name, @"^VoiceInput-(?:Setup-|Portable-x64-)(\d+\.\d+\.\d+)(?:-(?:alpha|beta|rc)\.\d+)?\.(?:exe|zip)$");
                 bool stale = name.EndsWith(".part", StringComparison.OrdinalIgnoreCase) ||
-                    current != null && package.Success && Version.TryParse(package.Groups[1].Value, out var version) && version <= current;
+                    baseline != null && package.Success && Version.TryParse(package.Groups[1].Value, out var version) &&
+                    (currentIsPrerelease ? version < baseline : version <= baseline);
                 if (stale) try { File.Delete(path); } catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
             }
         }

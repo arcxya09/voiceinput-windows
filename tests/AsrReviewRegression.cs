@@ -97,7 +97,7 @@ static partial class StartupCaptureRegression
         {
             int calls = 0; var turn = new Turn();
             await using var f = await Fixture.Create([turn], (_, _) => { calls++; return Task.FromResult(ReviewReply("核天体物理实验。")); });
-            await f.App.SaveSettingsAsync(f.App.Settings with { SaveMemory = true }, f.App.Keys);
+            await f.App.SaveSettingsAsync(f.App.Settings with { SaveMemory = true, SmartPunctuationEnabled = true }, f.App.Keys);
             string id = await PrepareReview(f, turn);
             await f.App.Repository.BarrierAsync();
             var streaming = (await f.App.SnapshotAsync()).Segments.Single();

@@ -540,7 +540,7 @@ static partial class StartupCaptureRegression
             bool cancelledResult=scenario is "escape" or "escape-polish" or "escape-copy" or "escape-paste";
             if(cancelDuringDelivery)Check(result.Status=="本轮输入已取消。","复制/粘贴的边界结果覆盖了原始Esc取消原因："+result.Status);
             string expectedText=scenario=="empty"?"":scenario is "no-focus-polish" or "activity-polish"?"这个方案我们先试一下。":turn.Socket.FinalText;
-            if((!cancelledResult||cancelDuringDelivery)&&scenario!="incomplete")expectedText=SmartPunctuation.Format(expectedText);
+            if(fixture.App.Settings.SmartPunctuationEnabled&&(!cancelledResult||cancelDuringDelivery)&&scenario!="incomplete")expectedText=SmartPunctuation.Format(expectedText);
             Check(result.Text==expectedText,"收尾正文丢失或未采用完整润色："+result.Text);
             bool direct=scenario is "direct-typed" or "direct-partial" or "direct-partial-new-copy";
             if (scenario is "direct-partial-new-copy" or "clipboard-changed")

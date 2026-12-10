@@ -24,7 +24,7 @@ internal static class SmartPunctuationRegression
                 Check(PolishRules.ResolvePrompt(PolishRules.PreviousSystemPrompt.ReplaceLineEndings(newline))==PolishRules.SystemPrompt,"不同换行符的旧默认提示词未迁移");
             string custom=PolishRules.PreviousSystemPrompt+"\n保留作者指定风格。";
             Check(PolishRules.ResolvePrompt(custom)==custom);
-            Check(new AppSettings().SmartPunctuationEnabled);
+            Check(!new AppSettings().SmartPunctuationEnabled);
             return Task.CompletedTask;
         });
         foreach(string mode in new[]{"disabled-polish","polished","timeout","expedite","disabled-setting"})
@@ -32,7 +32,7 @@ internal static class SmartPunctuationRegression
         {
             await using var f=await ControllerFixture.Create(async(_,token)=>
             { if(mode=="timeout")await Task.Delay(5000,token);return ControllerFixture.Reply("测试一下"); });
-            await f.App.SaveSettingsAsync(f.App.Settings with{SmartPunctuationEnabled=mode!="disabled-setting",PolishEnabled=mode!="disabled-polish"},f.App.Keys);
+            await f.App.SaveSettingsAsync(f.App.Settings with{SmartPunctuationEnabled=mode!="disabled-setting",PolishEnabled=mode!="disabled-polish",PreferFastDelivery=mode=="timeout"},f.App.Keys);
             var seed=await f.Seed("测试一下。");await f.App.LoadSessionAsync(seed.Session);
             using var expedite=new CancellationTokenSource();if(mode=="expedite")expedite.Cancel();
             await f.App.FinishCurrentAsync(seed.Session.Id,forDelivery:true,expedite:expedite.Token);

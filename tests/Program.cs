@@ -321,7 +321,7 @@ await Test("升级旧默认录音时限，保留用户自定义时限与提示�
     string dir=Path.Combine(Path.GetTempPath(),"Settings12-"+JsonCodec.Id());Directory.CreateDirectory(dir);
     try
     {
-        var store=new SettingsStore(dir,new TestProtector());store.Save(new(){SchemaVersion=3,MaxHoldSeconds=120,SilenceMs=800,PolishPrompt="保持句式",GenerationMaxThinking=true},new("TEST","TEST"));var upgraded=store.Load();Assert(upgraded.SchemaVersion==4&&upgraded.MaxHoldSeconds==600&&upgraded.SilenceMs==2500&&upgraded.GenerationMaxThinking&&upgraded.PolishPrompt=="保持句式");
+        var store=new SettingsStore(dir,new TestProtector());store.Save(new(){SchemaVersion=3,MaxHoldSeconds=120,SilenceMs=800,PolishPrompt="保持句式",GenerationMaxThinking=true,SmartPunctuationEnabled=true,PolishEnabled=true,PreferFastDelivery=true},new("TEST","TEST"));var upgraded=store.Load();Assert(upgraded.SchemaVersion==AppSettings.CurrentSchemaVersion&&upgraded.MaxHoldSeconds==600&&upgraded.SilenceMs==2500&&upgraded.GenerationMaxThinking&&upgraded.PolishPrompt=="保持句式"&&!upgraded.SmartPunctuationEnabled&&!upgraded.PolishEnabled&&!upgraded.PreferFastDelivery);
         store.Save(upgraded with{SchemaVersion=3,MaxHoldSeconds=90,SilenceMs=1300},new());Assert(store.Load().MaxHoldSeconds==90&&store.Load().SilenceMs==1300);
     }
     finally{Directory.Delete(dir,true);}

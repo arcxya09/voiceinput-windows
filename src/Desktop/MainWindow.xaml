@@ -565,8 +565,8 @@
                                         <StackPanel Spacing="12">
                                             <TextBlock Text="识别效果" Style="{StaticResource SectionTitle}"/>
                                             <CheckBox x:Name="AdaptiveAsrBox" Content="根据音量和背景噪声自动调整识别灵敏度"/>
-                                            <CheckBox x:Name="SmartPunctuationBox" Content="智能标点：短输入省略句末句号"/>
-                                            <TextBlock Text="适用于单词、短语和简短单句；保留问号、感叹号、多句及专业符号。关闭润色或润色超时也会生效。" Style="{StaticResource SecondaryText}"/>
+                                            <CheckBox x:Name="SmartPunctuationBox" Content="智能标点：短输入省略句末句号（默认关闭）"/>
+                                            <TextBlock Text="按需开启后，适用于单词、短语和简短单句；保留问号、感叹号、多句及专业符号。关闭润色或润色超时也会生效。" Style="{StaticResource SecondaryText}"/>
                                             <CheckBox x:Name="HighAccuracyBox" Content="高精度模式：松开后复核整段语音（默认关闭）"/>
                                             <TextBlock Text="按需开启后，使用百炼 qwen-audio-3.1-asr-flash 再次识别完整录音，会增加一次识别费用和等待时间。单次最多复核 3 分钟，最长等待 12 秒；失败或超时使用实时结果。回车跳过等待，Esc 取消输入。音频仅暂存内存。" Style="{StaticResource SecondaryText}"/>
                                         </StackPanel>
@@ -574,10 +574,10 @@
                                     <Border Style="{StaticResource Card}">
                                         <StackPanel Spacing="12">
                                             <TextBlock Text="全文润色" Style="{StaticResource SectionTitle}"/>
-                                            <TextBlock Text="DeepSeek · 松开后统一整理全文，保护原意、数字与专业词条。" Style="{StaticResource SecondaryText}"/>
+                                            <TextBlock Text="DeepSeek · 按需开启后，松开按键统一整理全文，保护原意、数字与专业词条（默认关闭，识别收尾后直接结合本地词库纠错零等待直出）。" Style="{StaticResource SecondaryText}"/>
                                             <PasswordBox x:Name="DeepSeekKeyBox" Header="API Key" PasswordRevealMode="Peek"/>
-                                            <CheckBox x:Name="PolishBox" Content="启用轻量润色"/>
-                                            <CheckBox x:Name="FastDeliveryBox" Content="优先快速上屏"/>
+                                            <CheckBox x:Name="PolishBox" Content="启用轻量润色（默认关闭）"/>
+                                            <CheckBox x:Name="FastDeliveryBox" Content="优先快速上屏（默认关闭）"/>
                                             <TextBlock Text="语音复核完成后，自动复制或上屏最多等待润色 0.8 秒，超时使用完整识别正文及已确认纠错；关闭后等待完整润色。松手后回车加速、Esc 取消。" Style="{StaticResource SecondaryText}"/>
                                             <CheckBox x:Name="PreviousBox" Visibility="Collapsed" Content="旧版分片上下文设置"/>
                                             <Button x:Name="TestDeepSeekButton" Content="保存设置并测试 DeepSeek" Click="TestDeepSeek_Click"/>
@@ -677,10 +677,10 @@
                                     <Border Style="{StaticResource Card}">
                                         <StackPanel Spacing="10">
                                             <TextBlock Text="自动更新" Style="{StaticResource SectionTitle}"/>
-                                            <CheckBox x:Name="AutoCheckUpdateBox"><TextBlock Text="启动后自动检查新版（每 6 小时）" TextWrapping="Wrap"/></CheckBox>
-                                            <CheckBox x:Name="AutoDownloadUpdateBox"><TextBlock Text="发现新版后自动下载" TextWrapping="Wrap"/></CheckBox>
-                                            <CheckBox x:Name="AutoInstallUpdateBox"><TextBlock Text="电脑空闲或退出程序时自动安装已下载的新版" TextWrapping="Wrap"/></CheckBox>
-                                            <TextBlock Text="自动安装只在管理窗口关闭、3 分钟没有键盘鼠标操作时进行，不会打断听写；安装在后台完成并自动重新打开。新版下载好后，也可点击托盘提示或托盘菜单立即安装。" Style="{StaticResource SecondaryText}"/>
+                                            <CheckBox x:Name="AutoCheckUpdateBox"><TextBlock Text="启动后自动检查新版（每 2 小时，断网自动退避重试）" TextWrapping="Wrap"/></CheckBox>
+                                            <CheckBox x:Name="AutoDownloadUpdateBox"><TextBlock Text="发现新版后后台自动下载并校验" TextWrapping="Wrap"/></CheckBox>
+                                            <CheckBox x:Name="AutoInstallUpdateBox"><TextBlock Text="下载完成后后台无感安装并自动重启（无需点击）" TextWrapping="Wrap"/></CheckBox>
+                                            <TextBlock Text="开启无感更新后，新版在后台下载并通过 SHA-256 校验后无需人工点击，会在非听写状态（听写结束后保留 15 秒保护期）且无未保存设置时自动静默升级并重启驻留托盘，不抢占当前窗口焦点；退出程序时也会顺便完成更新。" Style="{StaticResource SecondaryText}"/>
                                         </StackPanel>
                                     </Border>
                                     <Border Style="{StaticResource Card}">

@@ -233,5 +233,133 @@ internal static class UpdateRegression
             fixture.Protector.Fail = null; await fixture.App.PrepareUpdateAsync();
             Check((await fixture.App.Repository.LoadSessionAsync(source.Session.Id))!.Segments.Single().FinalText == "更新前修订。");
         });
+        await test("更新：3.0.0 零点击无感升级策略（托盘即装、听写保护期、窗口焦点门控与断网退避）", () =>
+        {
+            var readyInTray = new AutoUpdateSnapshot(
+                AutoInstallEnabled: true,
+                UpdateSupported: true,
+                HasDownloadedUpdate: true,
+                UpdateBusy: false,
+                UpdateInstalling: false,
+                AutoInstallPaused: false,
+                AutoInstallFailedBefore: false,
+                ShuttingDown: false,
+                ManagementBusy: false,
+                VoiceTurnActive: false,
+                TrayMenuOpen: false,
+                HasUnsavedSettings: false,
+                WindowVisible: false,
+                WindowMinimized: false,
+                WindowForeground: false,
+                SinceLastVoiceActivity: null,
+                SinceWindowUnfocused: TimeSpan.Zero,
+                SystemInputIdle: TimeSpan.Zero);
+
+            // Hidden in tray: installs immediately even while the user is actively typing/moving the mouse elsewhere.
+            Check(AutoUpdatePolicy.CanAutoInstall(readyInTray), "托盘驻留时不应等待全系统键鼠空闲");
+
+            // Minimized window: also treated as non-intrusive background state.
+            Check(AutoUpdatePolicy.CanAutoInstall(readyInTray with { WindowVisible = true, WindowMinimized = true }), "最小化窗口应允许后台无感更新");
+
+            // Unfocused background window: waits 30s after losing focus, then upgrades quietly.
+            Check(!AutoUpdatePolicy.CanAutoInstall(readyInTray with { WindowVisible = true, SinceWindowUnfocused = TimeSpan.FromSeconds(10) }), "刚切走焦点不足30秒不应立即重启");
+            Check(AutoUpdatePolicy.CanAutoInstall(readyInTray with { WindowVisible = true, SinceWindowUnfocused = TimeSpan.FromSeconds(30) }), "后台非焦点满30秒应允许无感更新");
+
+            // Foreground window: only upgrades automatically if user walked away (>= 2 minutes input idle).
+            Check(!AutoUpdatePolicy.CanAutoInstall(readyInTray with { WindowVisible = true, WindowForeground = true, SystemInputIdle = TimeSpan.FromSeconds(30) }), "前台活动窗口不应突然退出");
+            Check(AutoUpdatePolicy.CanAutoInstall(readyInTray with { WindowVisible = true, WindowForeground = true, SystemInputIdle = TimeSpan.FromMinutes(2) }), "前台长期无操作应允许自动更新");
+
+            // Voice turn and 15-second post-dictation edit/retry learning protection window.
+            Check(!AutoUpdatePolicy.CanAutoInstall(readyInTray with { VoiceTurnActive = true }), "听写进行中严禁重启");
+            Check(!AutoUpdatePolicy.CanAutoInstall(readyInTray with { ManagementBusy = true }), "管理或收尾操作进行中严禁重启");
+            Check(!AutoUpdatePolicy.CanAutoInstall(readyInTray with { SinceLastVoiceActivity = TimeSpan.FromSeconds(8) }), "上屏后15秒学习保护期内不应重启");
+            Check(AutoUpdatePolicy.CanAutoInstall(readyInTray with { SinceLastVoiceActivity = TimeSpan.FromSeconds(15) }), "上屏满15秒后应立即放行无感更新");
+
+            // Safety gates: unsaved settings, open tray menu, prior rollback failure, paused or disabled.
+            Check(!AutoUpdatePolicy.CanAutoInstall(readyInTray with { HasUnsavedSettings = true }), "存在未保存设置时不应重启");
+            Check(!AutoUpdatePolicy.CanAutoInstall(readyInTray with { TrayMenuOpen = true }), "托盘菜单打开时不应重启");
+            Check(!AutoUpdatePolicy.CanAutoInstall(readyInTray with { AutoInstallFailedBefore = true }), "上次自动安装失败回退后不应循环重启");
+            Check(!AutoUpdatePolicy.CanAutoInstall(readyInTray with { AutoInstallPaused = true }), "暂停自动更新后不应自动重启");
+            Check(!AutoUpdatePolicy.CanAutoInstall(readyInTray with { AutoInstallEnabled = false }), "关闭自动安装开关后不应自动重启");
+
+            // Exponential backoff schedule on transient network failures.
+            Check(AutoUpdatePolicy.NextCheckDelay(0) == TimeSpan.FromHours(2));
+            Check(AutoUpdatePolicy.NextCheckDelay(1) == TimeSpan.FromMinutes(1));
+            Check(AutoUpdatePolicy.NextCheckDelay(2) == TimeSpan.FromMinutes(5));
+            Check(AutoUpdatePolicy.NextCheckDelay(3) == TimeSpan.FromMinutes(15));
+            Check(AutoUpdatePolicy.NextCheckDelay(4) == TimeSpan.FromMinutes(30));
+            Check(AutoUpdatePolicy.NextCheckDelay(5) == TimeSpan.FromHours(1));
+            Check(AutoUpdatePolicy.NextCheckDelay(12) == TimeSpan.FromHours(1));
+
+            // Both 2.8.1 stable and 3.0.0-alpha.2 prerelease accept v3.0.0 formal release; 3.0.0 stable itself is up to date.
+            string v300 = Metadata("v3.0.0");
+            Check(GitHubUpdates.ParseRelease(v300, new(2, 8, 1, 0), currentIsPrerelease: false)?.Tag == "v3.0.0", "2.8.1 应能检测到 v3.0.0");
+            Check(GitHubUpdates.ParseRelease(v300, new(3, 0, 0, 0), currentIsPrerelease: true)?.Tag == "v3.0.0", "3.0.0-alpha.2 应能升级至 v3.0.0 正式版");
+            Check(GitHubUpdates.ParseRelease(v300, new(3, 0, 0, 0), currentIsPrerelease: false) == null, "3.0.0 正式版不应重复提示 v3.0.0");
+            return Task.CompletedTask;
+        });
+        await test("更新：预发布版升级期间保留同基线正式版安装包，正式版启动后自动清理旧包", () => InDirectory(directory =>
+        {
+            string updates = Path.Combine(directory, "updates");
+            Directory.CreateDirectory(updates);
+            string[] files =
+            [
+                "VoiceInput-Setup-2.8.1.exe",
+                "VoiceInput-Setup-3.0.0-alpha.2.exe",
+                "VoiceInput-Setup-3.0.0.exe",
+                "VoiceInput-Portable-x64-3.0.0.zip",
+                "VoiceInput-Setup-3.0.1.exe",
+                "VoiceInput-Setup-3.0.0.exe.1234.part"
+            ];
+            foreach (string f in files) File.WriteAllText(Path.Combine(updates, f), "pkg");
+
+            // While still running 3.0.0-alpha.2 (AssemblyVersion 3.0.0.0, currentIsPrerelease: true), keep downloaded 3.0.0 packages.
+            PortableUpdate.Cleanup(updates, null, new Version(3, 0, 0, 0), currentIsPrerelease: true);
+            Check(!File.Exists(Path.Combine(updates, "VoiceInput-Setup-2.8.1.exe")), "旧版 2.8.1 安装包应被清理");
+            Check(!File.Exists(Path.Combine(updates, "VoiceInput-Setup-3.0.0.exe.1234.part")), "未完成 .part 文件应被清理");
+            Check(File.Exists(Path.Combine(updates, "VoiceInput-Setup-3.0.0.exe")) && File.Exists(Path.Combine(updates, "VoiceInput-Portable-x64-3.0.0.zip")),
+                "预发布版不应误删刚下载的 3.0.0 正式版更新包");
+
+            // Once 3.0.0 formal release is running (currentIsPrerelease: false), clean up 3.0.0 and 3.0.0-alpha.2 packages, keep 3.0.1.
+            PortableUpdate.Cleanup(updates, null, new Version(3, 0, 0, 0), currentIsPrerelease: false);
+            Check(!File.Exists(Path.Combine(updates, "VoiceInput-Setup-3.0.0.exe")) &&
+                  !File.Exists(Path.Combine(updates, "VoiceInput-Portable-x64-3.0.0.zip")) &&
+                  !File.Exists(Path.Combine(updates, "VoiceInput-Setup-3.0.0-alpha.2.exe")), "3.0.0 正式版启动后应清理同版本及预发布安装包");
+            Check(File.Exists(Path.Combine(updates, "VoiceInput-Setup-3.0.1.exe")), "更新版本 3.0.1 的包应保留");
+            return Task.CompletedTask;
+        }));
+        await test("更新：3.0.0 SchemaVersion 5 覆写关闭智能标点、轻量润色与优先快速上屏，升级后手动重开可持久化", () => InDirectory(directory =>
+        {
+            // 1. Fresh install defaults.
+            var fresh = new AppSettings();
+            Check(fresh.SchemaVersion == 5 && !fresh.SmartPunctuationEnabled && !fresh.PolishEnabled && !fresh.PreferFastDelivery,
+                "3.0.0 新装默认必须关闭智能标点、轻量润色和优先快速上屏");
+            var store = new SettingsStore(directory, new TestProtector());
+            var initialLoad = store.Load();
+            Check(initialLoad.SchemaVersion == 5 && !initialLoad.SmartPunctuationEnabled && !initialLoad.PolishEnabled && !initialLoad.PreferFastDelivery);
+
+            // 2. Existing v2.8.1 / 3.0.0-alpha.2 user (SchemaVersion 4 with all three flags true) -> overridden to false on upgrade.
+            File.WriteAllText(Path.Combine(directory, "settings.json"),
+                """{"schemaVersion":4,"workspaceId":"ws-prod","hotkey":"F8","highAccuracyEnabled":true,"smartPunctuationEnabled":true,"polishEnabled":true,"preferFastDelivery":true}""");
+            var migratedV4 = store.Load();
+            Check(migratedV4.SchemaVersion == 5 && !migratedV4.SmartPunctuationEnabled && !migratedV4.PolishEnabled && !migratedV4.PreferFastDelivery,
+                "SchemaVersion 4 升级至 5 必须强制覆写关闭三个参数");
+            Check(migratedV4.WorkspaceId == "ws-prod" && migratedV4.Hotkey == "F8" && migratedV4.HighAccuracyEnabled,
+                "SchemaVersion 5 迁移必须完整保留其他用户设置");
+
+            // 3. Ancient config without schemaVersion property -> also overridden to false.
+            File.WriteAllText(Path.Combine(directory, "settings.json"),
+                """{"legacyEndpoint":true,"smartPunctuationEnabled":true,"polishEnabled":true,"preferFastDelivery":true}""");
+            var migratedLegacy = store.Load();
+            Check(migratedLegacy.SchemaVersion == 5 && !migratedLegacy.SmartPunctuationEnabled && !migratedLegacy.PolishEnabled && !migratedLegacy.PreferFastDelivery,
+                "无 schemaVersion 的旧配置升级也必须覆写关闭三个参数");
+
+            // 4. Explicit user re-enable on SchemaVersion 5 -> preserved across restarts without re-overwriting.
+            store.Save(migratedV4 with { SmartPunctuationEnabled = true, PolishEnabled = true, PreferFastDelivery = true }, new("B_KEY", "D_KEY"));
+            var reopened = new SettingsStore(directory, new TestProtector()).Load();
+            Check(reopened.SchemaVersion == 5 && reopened.SmartPunctuationEnabled && reopened.PolishEnabled && reopened.PreferFastDelivery,
+                "用户在 3.0.0 手动开启并保存后重启不得再次被重置");
+            return Task.CompletedTask;
+        }));
     }
 }
