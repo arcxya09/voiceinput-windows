@@ -27,7 +27,7 @@ public partial class MainWindow
     private DateTimeOffset nextUpdateCheck = DateTimeOffset.MinValue;
     private DateTimeOffset? lastVoiceActivityUtc;
     private DateTimeOffset lastWindowFocusedUtc = DateTimeOffset.MinValue;
-    private static Version CurrentVersion => typeof(Program).Assembly.GetName().Version ?? new Version(3, 0, 0);
+    private static Version CurrentVersion => typeof(Program).Assembly.GetName().Version ?? new Version(3, 0, 1);
     internal static string DisplayVersion => AppController.DisplayVersion;
     internal static bool IsPrereleaseBuild => DisplayVersion.Contains('-');
     private static string UpdatesDirectory => Path.Combine(Program.DataDirectory, "updates");
@@ -165,6 +165,7 @@ public partial class MainWindow
 
     private void RefreshUpdateButtons()
     {
+        if (IsShuttingDown) return;
         UpdateCheckButton.IsEnabled = !updateBusy && !updateInstalling;
         UpdateDownloadButton.IsEnabled = availableUpdate != null && updateKind != UpdateKind.Unsupported && !updateBusy && !updateInstalling;
         UpdateDownloadButton.Content = downloadedUpdate != null ? "重新下载" : "下载";
@@ -214,8 +215,8 @@ public partial class MainWindow
             ScheduleNextUpdateAttempt(succeeded: false);
             UpdateFailure(error);
         }
-        finally { updateCancellation.Dispose(); updateCancellation = null; updateBusy = false; RefreshUpdateButtons(); }
-        if (download && !shuttingDown) await DownloadUpdateAsync(automatic);
+        finally { updateCancellation?.Dispose(); updateCancellation = null; updateBusy = false; if (!IsShuttingDown) RefreshUpdateButtons(); }
+        if (download && !IsShuttingDown) await DownloadUpdateAsync(automatic);
     }
 
     private async Task DownloadUpdateAsync(bool automatic = false)
@@ -249,8 +250,18 @@ public partial class MainWindow
             ScheduleNextUpdateAttempt(succeeded: false);
             UpdateFailure(error);
         }
-        finally { updateCancellation.Dispose(); updateCancellation = null; updateBusy = false; UpdateProgress.Visibility = Visibility.Collapsed; RefreshUpdateButtons(); }
-        if (downloadedUpdate != null && !shuttingDown && controller.Settings.AutoInstallUpdates)
+        finally
+        {
+            updateCancellation?.Dispose();
+            updateCancellation = null;
+            updateBusy = false;
+            if (!IsShuttingDown)
+            {
+                UpdateProgress.Visibility = Visibility.Collapsed;
+                RefreshUpdateButtons();
+            }
+        }
+        if (downloadedUpdate != null && !IsShuttingDown && controller.Settings.AutoInstallUpdates)
             await TryAutoInstallUpdateAsync();
     }
 
@@ -351,7 +362,7 @@ public partial class MainWindow
                 tray?.ShowBalloonTip(6000, "VoiceInput 新版未安装", UpdateStatusText.Text, System.Windows.Forms.ToolTipIcon.Warning);
             }
         }
-        finally { updateInstalling = false; if (!closed) RefreshUpdateButtons(); }
+        finally { updateInstalling = false; if (!IsShuttingDown) RefreshUpdateButtons(); }
     }
 
     private async void UpdateBalloon_Clicked(object? sender, EventArgs e)

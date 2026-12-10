@@ -158,7 +158,7 @@ public partial class MainWindow
         => displayed == source || displayed.Replace("\r\n", "\n").Replace('\r', '\n') == source.Replace("\r\n", "\n").Replace('\r', '\n');
     private void ScrollTranscriptToEnd(TextBox box) => DispatcherQueue.TryEnqueue(() =>
     {
-        if (closed) return;
+        if (IsShuttingDown) return;
         box.UpdateLayout();
         if (FindVisual<ScrollViewer>(box) is { } scroll) scroll.ChangeView(null, scroll.ScrollableHeight, null, true);
     });

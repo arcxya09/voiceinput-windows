@@ -29,6 +29,7 @@ public partial class MainWindow : Window
     private bool? displayedManagementBusy;
     private CancellationTokenSource? search;
     private bool ready,updating,closed,shuttingDown,microphoneTesting,settingsFormLoaded;
+    internal bool IsShuttingDown => Volatile.Read(ref shuttingDown) || Volatile.Read(ref closed);
     private bool savingSettings,changingProject,changingLearning,updatingLearning,testingConnection,extractingCurrent;
     private int managementOperations;
     private bool ManagementOperationBusy=>Volatile.Read(ref managementOperations)>0||Dialogs.IsOpen||pickerOpen||correctionBusy||extractingHistory||extractingCurrent||generatingTerms||importingGenerated||testingPrompt||testingConnection||microphoneTesting||savingSettings||changingProject||changingLearning;
@@ -56,7 +57,7 @@ public partial class MainWindow : Window
         ConfigureWindow();InitializeStartupSettings();
         SystemEvents.PowerModeChanged+=PowerChanged;SystemEvents.SessionSwitch+=SessionChanged;
     }
-    private void UI(Action fn){if(!closed)DispatcherQueue.TryEnqueue(()=>{if(!closed)fn();});}
+    private void UI(Action fn){if(!IsShuttingDown)DispatcherQueue.TryEnqueue(()=>{if(!IsShuttingDown)fn();});}
     public async void Ready()
     {
         try
@@ -97,6 +98,7 @@ public partial class MainWindow : Window
 
     private void Render()
     {
+        if (IsShuttingDown) return;
         UpdateRenderInterval();
         bool busy = ManagementBusy;
         if(ptt?.Busy==true||(voicePreview.TurnId!=null&&!voicePreview.IsCompleted))MarkVoiceActivity();
@@ -154,7 +156,25 @@ public partial class MainWindow : Window
     }
     public void OpenManager(){MarkWindowFocused();Show();if(AppWindow.Presenter is OverlappedPresenter presenter)presenter.Restore();Activate();}
     private void EnsureIdle(){if(Volatile.Read(ref managementOperations)>0)throw new InvalidOperationException("管理操作尚未完成，请稍候。");if(correctionBusy)throw new InvalidOperationException("纠错学习操作尚未完成，请稍候。");if(savingSettings||changingProject||changingLearning)throw new InvalidOperationException("设置或项目切换正在保存，请稍候。");if(extractingHistory)throw new InvalidOperationException("全部历史词条提取尚未结束，请先取消或等待完成。");if(generatingTerms||importingGenerated)throw new InvalidOperationException("词库生成或导入尚未结束，请稍候或先取消生成。");if(testingPrompt)throw new InvalidOperationException("提示词试用尚未结束，请稍候。");if(testingConnection)throw new InvalidOperationException("连接测试尚未结束，请稍候。");if(microphoneTesting)throw new InvalidOperationException("麦克风测试尚未结束，请稍候。");if(ptt?.Busy==true)throw new InvalidOperationException("当前输入尚未完成，请松开快捷键并等待结果后再操作。");}
-    private async Task Safe(Func<Task> fn){try{await fn();}catch(OperationCanceledException){StatusText.Text="操作已取消。";controller.Log.Write("UI","OperationCancelled");}catch(Exception e){controller.Log.Write("UI","OperationFailed",exception:e);await Dialogs.MessageAsync(this,"语音输入法",AppController.SafeError(e));}}
+    private async Task Safe(Func<Task> fn)
+    {
+        try { await fn(); }
+        catch (OperationCanceledException)
+        {
+            controller.Log.Write("UI", "OperationCancelled");
+            if (!IsShuttingDown) StatusText.Text = "操作已取消。";
+        }
+        catch (Exception e)
+        {
+            if (IsShuttingDown)
+            {
+                controller.Log.Write("UI", "ShutdownOperationIgnored", exception: e);
+                return;
+            }
+            controller.Log.Write("UI", "OperationFailed", exception: e);
+            if (!IsShuttingDown) await Dialogs.MessageAsync(this, "语音输入法", AppController.SafeError(e));
+        }
+    }
     internal bool CanStartVoiceTurn() => !ManagementOperationBusy && !updateInstalling && !Volatile.Read(ref shuttingDown)
         && Volatile.Read(ref trayMenu)?.IsOpen != true;
     private Task Manage(Func<Task> action) => Safe(() => RunManagementOperationAsync(action));
@@ -172,7 +192,7 @@ public partial class MainWindow : Window
         await Safe(async()=>
         {
             try{EnsureIdle();changingProject=true;await controller.ChangeProjectAsync(id);}
-            finally{changingProject=false;ProjectsRefresh();}
+            finally{changingProject=false;if(!IsShuttingDown)ProjectsRefresh();}
         });
     }
     private async void SessionLearning_Changed(object sender,RoutedEventArgs e)
@@ -182,7 +202,7 @@ public partial class MainWindow : Window
         await Safe(async()=>
         {
             try{EnsureIdle();changingLearning=true;await controller.SetSessionLearningAsync(allow);}
-            finally{changingLearning=false;pending=await controller.SnapshotAsync();}
+            finally{changingLearning=false;if(!IsShuttingDown)pending=await controller.SnapshotAsync();}
         });
     }
     private async void NewProject_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>{string? name=await Dialogs.AskAsync(this,"新建项目","项目名称");if(name!=null){await controller.CreateProjectAsync(name);ProjectsRefresh();}});
@@ -352,7 +372,7 @@ public partial class MainWindow : Window
             string result=await controller.TestMicrophoneAsync(id);
             StatusText.Text=result;await Dialogs.TextAsync(this,"麦克风测试",result+"\n\n"+controller.Diagnostic);
         }
-        finally{TestMicrophoneButton.IsEnabled=true;microphoneTesting=false;if(enabled)ptt?.SetEnabled(true);}
+        finally{microphoneTesting=false;if(!IsShuttingDown){TestMicrophoneButton.IsEnabled=true;if(enabled)ptt?.SetEnabled(true);}}
     });
     private async void Diagnostics_Click(object sender,RoutedEventArgs e)=>await Dialogs.TextAsync(this,"录音诊断（可复制）",controller.Diagnostic);
 
@@ -400,10 +420,12 @@ public partial class MainWindow : Window
     private void SessionChanged(object sender,SessionSwitchEventArgs e){controller.Log.Write("Application","SessionChanged",fields:new Dictionary<string,object?>{["reason"]=e.Reason});if(e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.SessionLogoff or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect){ptt?.Cancel("Windows 会话已锁定或断开，自动输入已取消。");controller.Suspend();}}
     private async void ClosingWindow(AppWindow sender,AppWindowClosingEventArgs e)
     {
+        if(closed)return;
         e.Cancel=true;
+        if(shuttingDown)return;
         // With close-to-tray off, closing the window exits: install a downloaded update then,
         // as tray Exit does and as the update notification promises.
-        if(!controller.Settings.CloseToTray&&!closed&&!shuttingDown&&await InstallUpdateOnExitAsync())return;
+        if(!controller.Settings.CloseToTray&&await InstallUpdateOnExitAsync())return;
         await RequestExitAsync(false);
     }
     private async Task RequestExitAsync(bool explicitExit)
@@ -418,10 +440,23 @@ public partial class MainWindow : Window
             if(controller.FailedSaveCount>0&&!await Dialogs.ConfirmAsync(this,"仍有正文未保存",$"仍有 {controller.FailedSaveCount} 项保存失败。退出后未保存的部分可能无法恢复。\n取消可返回重试保存、复制或导出正文。","继续退出"))return;
         }
         finally{closingPrompt=false;}
-        shuttingDown=true;ready=false;updateTimer.Stop();updateCancellation?.Cancel();exportCancellation?.Cancel();generationCancel?.Cancel();promptPreviewCancel?.Cancel();controller.CancelGeneration();controller.CancelExtraction();
-        ptt?.SetEnabled(false);StatusText.Text="正在退出并保存…";
+        Volatile.Write(ref shuttingDown,true);
+        App.ShutdownGuard.BeginShutdown();
+        ready=false;updateTimer.Stop();render.Stop();
+        updateCancellation?.Cancel();exportCancellation?.Cancel();generationCancel?.Cancel();promptPreviewCancel?.Cancel();search?.Cancel();
+        controller.CancelGeneration();controller.CancelExtraction();
+        ptt?.SetEnabled(false);
+        try{StatusText.Text="正在退出并保存…";}catch{}
         controller.Log.Write("Application","ShutdownRequested");
         try{async Task Clean(){if(ptt!=null)await ptt.DisposeAsync();await controller.DisposeAsync();}await Clean().WaitAsync(TimeSpan.FromSeconds(12));}catch(Exception error){controller.Log.Write("Application","ShutdownCleanupFailed",exception:error);}
-        search?.Cancel();render.Stop();SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.SessionSwitch-=SessionChanged;tray?.Dispose();trayMenu?.Dispose();trayIcon?.Dispose();devices?.Dispose();overlay.Close();closed=true;Microsoft.UI.Xaml.Application.Current.Exit();
+        SystemEvents.PowerModeChanged-=PowerChanged;SystemEvents.SessionSwitch-=SessionChanged;
+        try{tray?.Dispose();}catch{}
+        try{trayMenu?.Dispose();}catch{}
+        try{trayIcon?.Dispose();}catch{}
+        try{devices?.Dispose();}catch{}
+        try{overlay.Close();}catch{}
+        Volatile.Write(ref closed,true);
+        Program.StartExitWatchdog(TimeSpan.FromSeconds(3));
+        Microsoft.UI.Xaml.Application.Current.Exit();
     }
 }

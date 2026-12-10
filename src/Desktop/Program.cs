@@ -10,6 +10,39 @@ internal static class Program
     internal static bool IsStartupLaunch { get; private set; }
     internal static RuntimeLog? Log { get; private set; }
     internal static string DataDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RealtimeTranscription");
+    private static int exitWatchdogArmed;
+
+    /// <summary>
+    /// Ensures a stalled WinUI message pump cannot leave a zombie background process after
+    /// <see cref="MainWindow"/> has already flushed SQLite/settings and requested exit.
+    /// </summary>
+    internal static void StartExitWatchdog(TimeSpan timeout)
+    {
+        if (Interlocked.Exchange(ref exitWatchdogArmed, 1) != 0) return;
+        var watchdog = new Thread(() =>
+        {
+            Thread.Sleep(timeout);
+            try
+            {
+                if (Log is { } log)
+                {
+                    log.Write("Application", "ExitWatchdogForcedExit", fields: new Dictionary<string, object?>
+                    {
+                        ["timeoutMs"] = (int)timeout.TotalMilliseconds,
+                        ["exitCode"] = Environment.ExitCode
+                    });
+                    log.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(1.5)).GetAwaiter().GetResult();
+                }
+            }
+            catch { }
+            Environment.Exit(Environment.ExitCode);
+        })
+        {
+            IsBackground = true,
+            Name = "VoiceInput.ExitWatchdog"
+        };
+        watchdog.Start();
+    }
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string? className, string title);
     [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr window, int command);

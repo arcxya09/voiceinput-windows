@@ -462,6 +462,20 @@ public static class DesktopSmoke
             checks.Add("Actual capsule Z order recovers from another topmost window and native demotion without taking focus; completion remains topmost, hides on time, stops maintenance and can show again");
             Stage("Verify production whole-text paste against isolated external controls");
             checks.AddRange(await InputDeliverySmoke.CheckAsync());
+            Stage("Verify non-recursive shutdown UI exception guard against closing-window COM 0x800710DD faults");
+            var isolatedGuard = new ShutdownExceptionGuard();
+            var guardLogs = new List<string>();
+            await isolatedGuard.HandleUnhandledAsync(
+                new COMException("Simulated closing window", unchecked((int)0x800710DD)),
+                (ev, _) => guardLogs.Add(ev),
+                () => throw new COMException("MainWindow.Content invalid on closing window", unchecked((int)0x800710DD)));
+            isolatedGuard.BeginShutdown();
+            bool postShutdownDialogCalled = false;
+            for (int i = 0; i < 25; i++)
+                await isolatedGuard.HandleUnhandledAsync(new InvalidOperationException("Late UI callback"), (ev, _) => guardLogs.Add(ev), () => { postShutdownDialogCalled = true; return Task.CompletedTask; });
+            Require(!postShutdownDialogCalled && guardLogs.Count == 1 + ShutdownExceptionGuard.MaxShutdownIgnoredLogs,
+                "Shutdown exception guard permitted post-shutdown UI dialog access or unbounded logs.");
+            checks.Add("Shutdown exception guard isolates closing-window COM 0x800710DD dialog faults, blocks post-shutdown dialog access, and caps shutdown log volume");
             Stage("Desktop UI verification completed");
         }
         catch (Exception e)

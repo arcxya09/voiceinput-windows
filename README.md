@@ -201,6 +201,7 @@ Pull Request 会执行回归测试、Windows 构建、发布脚本离线测试�
 ## 文档
 
 - [技术设计](docs/技术设计_v3.0.md)
+- [3.0.1 升级退出阶段异常死循环与自动重启修复](docs/releases/3.0.1.md)
 - [3.0.0 正式版：零点击无感升级、Qwen-Audio 3.1 与三层自适应词库](docs/releases/3.0.0.md)
 - [2.8.1 微信 4.x 等 Qt 应用全角标点吞字修复](docs/releases/2.8.1.md)
 - [2.8.0 普通权限下的上屏与听写历史学习](docs/releases/2.8.0.md)

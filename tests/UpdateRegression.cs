@@ -361,5 +361,89 @@ internal static class UpdateRegression
                 "用户在 3.0.0 手动开启并保存后重启不得再次被重置");
             return Task.CompletedTask;
         }));
+        await test("更新：3.0.1 退出阶段 WinUI 异常重入保护、COM 0x800710DD 隔离与日志风暴封顶", async () =>
+        {
+            var events = new List<string>();
+            var guard = new ShutdownExceptionGuard();
+            int dialogCalls = 0;
+
+            // 1. A closing window throwing COMException (0x800710DD) inside showErrorAsync must never escape or recurse.
+            var closingWindowComError = new System.Runtime.InteropServices.COMException("Window is closing", unchecked((int)0x800710DD));
+            await guard.HandleUnhandledAsync(
+                new InvalidOperationException("Late UI callback"),
+                (ev, _) => events.Add(ev),
+                () =>
+                {
+                    dialogCalls++;
+                    throw closingWindowComError;
+                });
+            Check(dialogCalls == 1 && !guard.IsShowingError, "错误对话框抛 COMException(0x800710DD) 时必须被安全吞掉并释放重入锁");
+            Check(events.Count == 1 && events[0] == "UnhandledUiException", "首次异常应准确记录 1 条 UnhandledUiException");
+
+            // 2. Re-entrant dispatcher exceptions while a dialog is awaiting must be suppressed without nested dialog calls.
+            events.Clear();
+            var dialogGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var firstTask = guard.HandleUnhandledAsync(
+                new InvalidOperationException("Primary UI fault"),
+                (ev, _) => events.Add(ev),
+                async () =>
+                {
+                    dialogCalls++;
+                    await dialogGate.Task;
+                });
+            Check(guard.IsShowingError, "对话框打开期间 IsShowingError 应为 true");
+            for (int i = 0; i < 20; i++)
+            {
+                await guard.HandleUnhandledAsync(
+                    closingWindowComError,
+                    (ev, _) => events.Add(ev),
+                    () => throw new InvalidOperationException("Must not re-enter dialog"));
+            }
+            dialogGate.SetResult();
+            await firstTask;
+            Check(dialogCalls == 2 && !guard.IsShowingError, "重入异常期间不得再次调用 showErrorAsync，结束后应释放状态");
+            Check(events.Count(e => e == "UnhandledUiExceptionSuppressed") == ShutdownExceptionGuard.MaxSuppressedReentrantLogs,
+                "重入抑制日志必须严格封顶，禁止无限刷屏");
+
+            // 3. Even a 5,000-exception storm outside shutdown must stay strictly log-bounded and never fault.
+            var stormEvents = new List<string>();
+            var stormGuard = new ShutdownExceptionGuard();
+            int stormDialogs = 0;
+            for (int i = 0; i < 5000; i++)
+            {
+                await stormGuard.HandleUnhandledAsync(
+                    closingWindowComError,
+                    (ev, _) => stormEvents.Add(ev),
+                    () => { stormDialogs++; throw closingWindowComError; });
+            }
+            Check(stormEvents.Count == ShutdownExceptionGuard.MaxUnhandledLogs + 1 &&
+                  stormEvents[^1] == "UnhandledUiExceptionLogLimitReached",
+                $"高频异常风暴日志数必须封顶为 {ShutdownExceptionGuard.MaxUnhandledLogs + 1} 条（实际 {stormEvents.Count} 条）");
+
+            // 4. Once BeginShutdown() is called, zero dialogs are invoked and shutdown logs are capped at MaxShutdownIgnoredLogs.
+            var shutdownEvents = new List<string>();
+            stormGuard.BeginShutdown();
+            Check(stormGuard.IsShuttingDown, "BeginShutdown 后 IsShuttingDown 必须为 true");
+            int postShutdownDialogs = 0;
+            await stormGuard.TryShowErrorAsync(() => { postShutdownDialogs++; return Task.CompletedTask; });
+            for (int i = 0; i < 1000; i++)
+            {
+                await stormGuard.HandleUnhandledAsync(
+                    closingWindowComError,
+                    (ev, _) => shutdownEvents.Add(ev),
+                    () => { postShutdownDialogs++; return Task.CompletedTask; });
+            }
+            Check(postShutdownDialogs == 0, "进入退出阶段后严禁再调用任何对话框或访问窗口 Content");
+            Check(shutdownEvents.Count == ShutdownExceptionGuard.MaxShutdownIgnoredLogs &&
+                  shutdownEvents.All(e => e == "ShutdownUiExceptionIgnored"),
+                "退出阶段被忽略的晚到 UI 异常日志必须严格封顶为 3 条");
+
+            // 5. Verify v3.0.1 formal release upgrade detection from 2.8.1, 3.0.0-alpha.2, and 3.0.0.
+            string v301 = Metadata("v3.0.1");
+            Check(GitHubUpdates.ParseRelease(v301, new(2, 8, 1, 0), currentIsPrerelease: false)?.Tag == "v3.0.1", "2.8.1 应能升级至 v3.0.1");
+            Check(GitHubUpdates.ParseRelease(v301, new(3, 0, 0, 0), currentIsPrerelease: true)?.Tag == "v3.0.1", "3.0.0-alpha.2 应能升级至 v3.0.1");
+            Check(GitHubUpdates.ParseRelease(v301, new(3, 0, 0, 0), currentIsPrerelease: false)?.Tag == "v3.0.1", "3.0.0 正式版应能自动无感升级至 v3.0.1");
+            Check(GitHubUpdates.ParseRelease(v301, new(3, 0, 1, 0), currentIsPrerelease: false) == null, "3.0.1 正式版不应重复提示升级 v3.0.1");
+        });
     }
 }
