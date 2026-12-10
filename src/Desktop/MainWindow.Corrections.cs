@@ -27,7 +27,7 @@ public partial class MainWindow
         int pending=all.Count(c=>c.State==CorrectionState.Pending);
         CorrectionTabLabel.Text=pending>0?$"纠错学习 · {pending}":"纠错学习";
         CorrectionStatus.Text=$"本项目待确认 {pending} 个 · 已学习 {all.Count(c=>c.State==CorrectionState.Learned)} 个 · 当前显示 {rows.Length} 个。"+(all.Count>=5000?" 已达记录上限，请整理或清除不再需要的来源项目。":"");
-        CorrectionHint.Text=!controller.Settings.LearnCorrections?"纠错学习已暂停，可在设置中开启。":!controller.Settings.SaveMemory||!controller.Settings.AllowLearning?"请启用文本记忆和词条整理，保存手动修订后才会发现候选。":"保存手动修订后自动发现候选；确认前可调整词条边界。次数按不同片段统计，三次及以上标记为“多次纠正”。";
+        CorrectionHint.Text=!controller.Settings.LearnCorrections?"纠错学习已暂停，可在设置中开启。":!controller.Settings.SaveMemory||!controller.Settings.AllowLearning?"请启用文本记忆和词条整理，保存修订或开启无感学习后才会发现候选。":"支持窗口内手动修订、上屏后原地改字及删退重说对比；跨多轮实证自动晋升项可在此一键关闭自动纠正或撤销屏蔽。";
     }
     private async void CorrectionFilter_Changed(object sender,RoutedEventArgs e){if(ready)await Safe(RefreshCorrections);}
     private async void CorrectionRefresh_Click(object sender,RoutedEventArgs e)=>await Safe(RefreshCorrections);

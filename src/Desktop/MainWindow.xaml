@@ -229,12 +229,14 @@
                                 </Grid.RowDefinitions>
                                 <local:ResponsivePanel Spacing="8">
                                     <TextBox x:Name="TermQuery" Width="230" PlaceholderText="按词条或识别原文筛选" TextChanged="TermFilter_Changed" AutomationProperties.Name="筛选词条"/>
-                                    <ComboBox x:Name="TermFilter" Width="130" SelectedIndex="0" SelectionChanged="TermFilter_Changed" HorizontalAlignment="Stretch" AutomationProperties.Name="词条状态">
+                                    <ComboBox x:Name="TermFilter" Width="136" SelectedIndex="0" SelectionChanged="TermFilter_Changed" HorizontalAlignment="Stretch" AutomationProperties.Name="词条状态">
                                         <ComboBoxItem Content="全部词条"/>
                                         <ComboBoxItem Content="已启用"/>
                                         <ComboBoxItem Content="待确认"/>
                                         <ComboBoxItem Content="已禁用"/>
                                         <ComboBoxItem Content="听写易混词"/>
+                                        <ComboBoxItem Content="L1 核心词"/>
+                                        <ComboBoxItem Content="L2 试用沙箱"/>
                                     </ComboBox>
                                     <Button Content="添加" Style="{StaticResource AccentButtonStyle}" Click="TermAdd_Click"/>
                                     <Button x:Name="TermEditButton" IsEnabled="False" Content="编辑" Click="TermEdit_Click"/>
@@ -243,10 +245,11 @@
                                             <MenuFlyout>
                                                 <MenuFlyoutItem Text="确认选中词条" Icon="Accept" Click="TermConfirm_Click"/>
                                                 <MenuFlyoutItem Text="禁用选中词条" Click="TermDisable_Click"/>
-                                                <MenuFlyoutItem Text="删除选中词条" Icon="Delete" Click="TermDelete_Click"/>
+                                                <MenuFlyoutItem Text="删除并永久屏蔽选中项" Icon="Delete" Click="TermDelete_Click"/>
                                                 <MenuFlyoutSeparator/>
                                                 <MenuFlyoutItem Text="查看词条来源" Click="TermEvidence_Click"/>
                                                 <MenuFlyoutItem Text="查看下轮热词" Click="NextHotwords_Click"/>
+                                                <MenuFlyoutItem Text="个人习惯画像与口头禅管理" Click="HabitReport_Click"/>
                                                 <MenuFlyoutSeparator/>
                                                 <MenuFlyoutItem Text="导入 TXT / CSV / JSON" Icon="Import" Click="TermImport_Click"/>
                                                 <MenuFlyoutItem Text="导出词库" Icon="Save" Click="TermExport_Click"/>
@@ -281,7 +284,10 @@
                                                         <TextBlock Text="{Binding Category}" Style="{StaticResource SecondaryText}" VerticalAlignment="Center"/>
                                                     </StackPanel>
                                                     <TextBlock Grid.Column="1" Text="{Binding ScopeLabel}" Style="{StaticResource SecondaryText}" VerticalAlignment="Center"/>
-                                                    <TextBlock Grid.Column="2" Text="{Binding StateLabel}" FontSize="12" VerticalAlignment="Center" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding TierLabel}" FontSize="12" Style="{StaticResource SecondaryText}" VerticalAlignment="Center"/>
+                                                        <TextBlock Text="{Binding StateLabel}" FontSize="12" VerticalAlignment="Center" Foreground="{ThemeResource AccentTextFillColorPrimaryBrush}"/>
+                                                    </StackPanel>
                                                     <TextBlock Grid.Row="1" Grid.ColumnSpan="3" Style="{StaticResource SecondaryText}">
                                                         <Run Text="手动权重 "/>
                                                         <Run Text="{Binding Weight}"/>
@@ -302,7 +308,10 @@
                                         </ListView.ItemTemplate>
                                     </ListView>
                                 </Border>
-                                <TextBlock x:Name="TermsCount" Grid.Row="3" Style="{StaticResource SecondaryText}"/>
+                                <StackPanel Grid.Row="3" Spacing="4">
+                                    <TextBlock x:Name="TermsCount" Style="{StaticResource SecondaryText}" TextWrapping="Wrap"/>
+                                    <TextBlock x:Name="HabitSummaryText" Style="{StaticResource SecondaryText}" TextWrapping="Wrap"/>
+                                </StackPanel>
                             </Grid>
                             </ScrollViewer>
                         </TabViewItem>
@@ -609,9 +618,15 @@
                                         <StackPanel Spacing="10">
                                             <TextBlock Text="词库" Style="{StaticResource SectionTitle}" Margin="0,0,0,2"/>
                                             <CheckBox x:Name="UseTermsBox"><TextBlock Text="启用词库（识别热词、保护与确认纠错）" TextWrapping="Wrap"/></CheckBox>
-                                            <CheckBox x:Name="AsrContextBox" Content="向 ASR 提供已选领域词上下文"/>
-                                            <CheckBox x:Name="DynamicTermsBox"><TextBlock Text="根据使用与人工纠错调整热词优先级（需允许本地学习）" TextWrapping="Wrap"/></CheckBox>
+                                            <CheckBox x:Name="AsrContextBox"><TextBlock Text="向 ASR 提供活跃话题、同窗口前文与易混词互补语境（≤400 字）" TextWrapping="Wrap"/></CheckBox>
+                                            <CheckBox x:Name="DynamicTermsBox"><TextBlock Text="根据指数衰减热度与纠错反馈动态选拔 200 热词（需允许本地学习）" TextWrapping="Wrap"/></CheckBox>
+                                            <CheckBox x:Name="AdaptiveLearningBox"><TextBlock Text="无感自适应学习：上屏后原地改字/删退重说学习、个人标点与口头禅习惯画像（全程普通权限）" TextWrapping="Wrap"/></CheckBox>
                                             <CheckBox x:Name="CorrectionLearningBox"><TextBlock Text="从手动修订中发现纠错候选（本地比较，确认后学习）" TextWrapping="Wrap"/></CheckBox>
+                                            <local:ResponsivePanel Spacing="8">
+                                                <Button Content="查看个人习惯画像" Click="HabitReport_Click"/>
+                                                <Button Content="重置本项目习惯画像" Click="ResetHabitProfile_Click"/>
+                                            </local:ResponsivePanel>
+                                            <TextBlock Text="单项目词库恒定封顶 750 词（L1 核心 ≤ 600 + L2 试用沙箱 ≤ 150），试用词 14 天未命中自动代谢淘汰，手动与置顶词永久保留。" Style="{StaticResource SecondaryText}"/>
                                         </StackPanel>
                                     </Border>
                                     <Border Style="{StaticResource Card}">

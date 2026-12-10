@@ -35,11 +35,41 @@ public static class PolishRules
     private static readonly string[] Relations = ["不", "没", "未", "无", "非", "否", "如果", "除非", "但是", "可能", "大约", "必须", "建议", "左", "右", "前", "后", "先", "再", "大于", "小于", "等于", "至少", "至多", "正", "负", "平方", "立方", "次方", "把", "被", "给", "从", "到"];
     private static readonly string[] AmbiguousEndings = ["不", "没", "未", "无", "非", "否", "如果", "假如", "要是", "除非", "只要", "一旦", "可能", "大概", "也许", "是否", "吗", "呢", "么", "吧", "?", "？"];
     public static bool PureFiller(string raw) => Regex.IsMatch(raw.Trim(), @"^(?:呃[，,、 \t]*){2,}。?$", RegexOptions.None, TimeSpan.FromMilliseconds(100));
-    public static string DeterministicClean(string raw, IEnumerable<string>? terms = null)
+    public static string DeterministicClean(string raw, IEnumerable<string>? terms = null, UserHabitProfile? habit = null)
     {
+        var protectedList = (terms ?? []).ToArray();
         string result = raw.Trim();
-        foreach (var change in Changes(result, terms ?? [] ).OrderByDescending(c => c.Start)) result = result.Remove(change.Start, change.Length).Insert(change.Start, change.Replacement);
-        return result;
+        foreach (var change in Changes(result, protectedList, smartPunctuation: true, habit: habit).OrderByDescending(c => c.Start))
+            result = result.Remove(change.Start, change.Length).Insert(change.Start, change.Replacement);
+        return habit != null ? habit.ApplySpacing(result, protectedList) : result;
+    }
+    public static string ApplyPersonalHabits(string text, IEnumerable<string>? terms, UserHabitProfile? habit)
+    {
+        if (habit == null || text.Length == 0) return text;
+        var activeFillers = habit.ActiveStarterFillers();
+        var spacing = habit.GetSpacingPreference();
+        if (activeFillers.Length == 0 && spacing == CjkLatinSpacingPreference.Neutral) return text;
+        var protectedList = (terms ?? []).ToArray();
+        string result = text;
+        if (activeFillers.Length > 0)
+        {
+            var mask = Protected(result, protectedList);
+            var removals = new List<(int Start, int Length)>();
+            foreach (Match sentence in Regex.Matches(result, @"(?:^|(?<=[。！？!?\r\n]))[^。！？!?\r\n]+[。！？!?]?", RegexOptions.None, TimeSpan.FromMilliseconds(200)))
+            {
+                string value = sentence.Value;
+                int offset = sentence.Index;
+                string? filler = activeFillers.FirstOrDefault(f => value.StartsWith(f, StringComparison.Ordinal));
+                if (filler != null && value.Length >= filler.Length + 4 && !value.Any(c => "\"“”‘’？?".Contains(c))
+                    && !mask.Skip(offset).Take(filler.Length).Any(x => x))
+                {
+                    removals.Add((offset, filler.Length));
+                }
+            }
+            foreach (var r in removals.OrderByDescending(x => x.Start))
+                result = result.Remove(r.Start, r.Length);
+        }
+        return spacing != CjkLatinSpacingPreference.Neutral ? habit.ApplySpacing(result, protectedList) : result;
     }
     private record Change(int Start, int Length, string Replacement, bool Exempt = false);
     private static bool[] Protected(string text, IEnumerable<string> terms)
@@ -56,10 +86,11 @@ public static class PolishRules
         }
         return mask;
     }
-    private static List<Change> Changes(string raw, IEnumerable<string> terms, bool smartPunctuation=true)
+    private static List<Change> Changes(string raw, IEnumerable<string> terms, bool smartPunctuation=true, UserHabitProfile? habit=null)
     {
         var changes = new List<Change>(); var mask = Protected(raw, terms);
         var literals = ConfirmedCorrections.ProtectedSpans(raw);
+        var extraFillers = habit?.ActiveStarterFillers() ?? [];
         bool Free(int start, int count) => !mask.Skip(start).Take(count).Any(x => x);
         bool InsertionFree(int at) => !(at > 0 && at < raw.Length && mask[at - 1] && mask[at])
             && !(at == raw.Length && at > 0 && literals[at - 1]);
@@ -71,11 +102,13 @@ public static class PolishRules
                 : c.Length == 0 ? c.Start > start && c.Start < start + length : c.Start < start + length && start < c.Start + c.Length)) return;
             changes.Add(new(start, length, replacement, exempt));
         }
-        if(smartPunctuation&&SmartPunctuation.Format(raw,terms)!=raw)changes.Add(new(raw.Length-1,1,"",true));
+        if(smartPunctuation&&SmartPunctuation.Format(raw,terms,habit)!=raw)changes.Add(new(raw.Length-1,1,"",true));
         foreach(Match sentence in Regex.Matches(raw,@"(?:^|(?<=[。！？!?\r\n]))[^。！？!?\r\n]+[。！？!?]?",RegexOptions.None,TimeSpan.FromMilliseconds(200)))
         {
             string value=sentence.Value;int offset=sentence.Index;
             if((value.StartsWith("嗯，")||value.StartsWith("呃，"))&&value.Length>=6&&!value.Any(c=>"\"“”‘’？?".Contains(c)))Add(offset,2,"",true);
+            else if(extraFillers.FirstOrDefault(f=>value.StartsWith(f,StringComparison.Ordinal)) is {} learnedFiller&&value.Length>=learnedFiller.Length+4&&!value.Any(c=>"\"“”‘’？?".Contains(c)))
+                Add(offset,learnedFiller.Length,"",true);
         }
         // Only adjacent repetition in a known grammatical frame is removable. Never remove
         // arbitrary repeated words (very/very, 人人, numbers, quoted emphasis or negation).
@@ -119,14 +152,14 @@ public static class PolishRules
         }
         return changes.OrderBy(c => c.Start).ThenBy(c => c.Length).ToList();
     }
-    public static ValidationResult Validate(string raw, string candidate, IEnumerable<string>? protectedTerms = null, bool smartPunctuation=true)
+    public static ValidationResult Validate(string raw, string candidate, IEnumerable<string>? protectedTerms = null, bool smartPunctuation=true, UserHabitProfile? habit=null)
     {
         if (JsonCodec.Count(raw) > MaxTextLength) return new(false, raw, "全文超过 30,000 字自动处理上限");
         var terms = protectedTerms?.ToArray() ?? [];
         candidate = candidate.Trim();
         if (candidate.Length == 0) return PureFiller(raw) && !terms.Any(t => t.Length > 0 && raw.Contains(t, StringComparison.Ordinal)) ? new(true, "", "纯填充") : new(false, raw, "异常空结果");
-        if (candidate == raw.Trim()) return new(true, candidate, "保留原文");
-        var changes = Changes(raw.Trim(), terms, smartPunctuation);
+        if (candidate == raw.Trim()) return new(true, ApplyPersonalHabits(candidate, terms, habit), "保留原文");
+        var changes = Changes(raw.Trim(), terms, smartPunctuation, habit);
         // A small dynamic program accepts exactly a subset of registered non-overlapping edits.
         var states = new Dictionary<int,int> { [0] = 0 }; int position = 0;
         int budget = (int)(JsonCodec.Count(raw) * .15);
@@ -149,7 +182,7 @@ public static class PolishRules
         string tail = raw.Trim()[position..];
         bool allowed = states.Keys.Any(at => at <= candidate.Length && candidate.AsSpan(at).SequenceEqual(tail.AsSpan()));
         if (!allowed) return new(false, raw, "修改超出已验证的口吃删除与标点规则，保留原文");
-        return new(true, candidate, "轻量润色");
+        return new(true, ApplyPersonalHabits(candidate, terms, habit), "轻量润色");
     }
     public static int Distance(string a, string b)
     {

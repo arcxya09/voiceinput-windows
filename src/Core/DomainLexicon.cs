@@ -93,26 +93,34 @@ heard_form 填写原文中实际出现的疑似误识词，并引用近期 asr �
         var topics = new List<DomainTopic>(); var terms = new List<TermData>();
         foreach (var item in topicsJson.EnumerateArray())
         {
-            string name = Read(item, "name", 48); int relevance = item.GetProperty("relevance").GetInt32(); var evidence = Evidence(item);
-            if (name.Length > 0 && relevance is >= 1 and <= 5 && evidence.Count > 0 && !topics.Any(t => t.Name == name)) topics.Add(new(name, relevance, evidence));
+            try
+            {
+                string name = Read(item, "name", 48); int relevance = item.GetProperty("relevance").GetInt32(); var evidence = Evidence(item);
+                if (name.Length > 0 && relevance is >= 1 and <= 5 && evidence.Count > 0 && !topics.Any(t => t.Name == name)) topics.Add(new(name, relevance, evidence));
+            }
+            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or ArgumentException) { }
         }
         foreach (var item in termsJson.EnumerateArray())
         {
-            string text = Read(item, "text", 32), topic = Read(item, "topic", 48), reason = Read(item, "risk_reason", 160), relation = Read(item, "relation", 160), risk = Read(item, "risk_type", 24);
-            int relevance = item.GetProperty("relevance").GetInt32(), difficulty = item.GetProperty("difficulty").GetInt32();
-            bool extended = item.GetProperty("extended").GetBoolean(); var evidence = Evidence(item);
-            if (JsonCodec.Count(text) < 2 || !text.Any(char.IsLetter) || Ordinary.Contains(text) || !topics.Any(t => t.Name == topic && t.Relevance >= 4)
-                || relevance is < 4 or > 5 || difficulty is < 3 or > 5 || reason.Length < 4 || relation.Length < 4
-                || risk is not ("homophone" or "rare_name" or "abbreviation" or "transliteration" or "segmentation")
-                || evidence.Count == 0 || !evidence.Any(e => map[e.SegmentId].Recent)) continue;
-            bool attested = evidence.Any(e => Lexicon.ContainsTerm(e.Quote, text));
-            if (extended == attested) continue;
-            string heard = item.TryGetProperty("heard_form", out _) ? Read(item, "heard_form", 32) : "";
-            var term = new TermData { Text = text, Scope = project, Origin = "Predicted", State = TermState.Enabled, Weight = 1, Protect = false,
-                Category = topic, Evidence = evidence.Select(e => e with { Influenced = map[e.SegmentId].Segment.InjectedTerms.Contains(text) }).ToList(), UpdatedAt = now, PredictionTopic = topic, PredictionReason = reason, PredictionRelation = relation,
-                PredictionHeardForm = heard, PredictionConfusion = Read(item, "confusion", 64), PredictionRisk = risk, PredictionRelevance = relevance, PredictionDifficulty = difficulty, PredictionExtended = extended };
-            if (heard.Length > 0 && !HasConfusionEvidence(term, samples)) continue;
-            term.Validate(); terms.Add(term);
+            try
+            {
+                string text = Read(item, "text", 32), topic = Read(item, "topic", 48), reason = Read(item, "risk_reason", 160), relation = Read(item, "relation", 160), risk = Read(item, "risk_type", 24);
+                int relevance = item.GetProperty("relevance").GetInt32(), difficulty = item.GetProperty("difficulty").GetInt32();
+                bool extended = item.GetProperty("extended").GetBoolean(); var evidence = Evidence(item);
+                if (JsonCodec.Count(text) < 2 || !text.Any(char.IsLetter) || Ordinary.Contains(text) || !topics.Any(t => t.Name == topic && t.Relevance >= 4)
+                    || relevance is < 4 or > 5 || difficulty is < 3 or > 5 || reason.Length < 4 || relation.Length < 4
+                    || risk is not ("homophone" or "rare_name" or "abbreviation" or "transliteration" or "segmentation")
+                    || evidence.Count == 0 || !evidence.Any(e => map[e.SegmentId].Recent)) continue;
+                bool attested = evidence.Any(e => Lexicon.ContainsTerm(e.Quote, text));
+                if (extended == attested) continue;
+                string heard = item.TryGetProperty("heard_form", out _) ? Read(item, "heard_form", 32) : "";
+                var term = new TermData { Text = text, Scope = project, Origin = "Predicted", State = TermState.Enabled, Weight = 1, Protect = false,
+                    Category = topic, Evidence = CompiledLexicon.CapEvidence(evidence.Select(e => e with { Influenced = map[e.SegmentId].Segment.InjectedTerms.Contains(text) }), text, trimQuotes: false), UpdatedAt = now, PredictionTopic = topic, PredictionReason = reason, PredictionRelation = relation,
+                    PredictionHeardForm = heard, PredictionConfusion = Read(item, "confusion", 64), PredictionRisk = risk, PredictionRelevance = relevance, PredictionDifficulty = difficulty, PredictionExtended = extended };
+                if (heard.Length > 0 && !HasConfusionEvidence(term, samples)) continue;
+                term.Validate(); terms.Add(term);
+            }
+            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or ArgumentException) { }
         }
         terms = SelectHints(terms);
         return new(new DomainProfile { ProjectId = project, Fingerprint = Fingerprint(samples), PolicyVersion = CurrentPolicyVersion, UpdatedAt = now, Topics = topics,

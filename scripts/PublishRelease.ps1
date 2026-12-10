@@ -148,13 +148,19 @@ function Verify-RemoteRelease($Release, [string[]]$Expected, [string]$SourceComm
     finally { if (Test-Path $directory) { Remove-Item $directory -Recurse -Force } }
 }
 
+function Test-ReleasePrerelease($Release) {
+    return ($Release.PSObject.Properties.Match('prerelease').Count -gt 0) -and [bool]$Release.prerelease
+}
+
 function Wait-PublishedRelease([string]$Tag, [string]$ExpectedCommit, [string[]]$Expected, [string]$LocalDirectory) {
+    $expectedPrerelease = $Version.Contains('-')
     # Publishing is performed once. An ambiguous mutation response causes only
     # safe read-back; it must never trigger a second release or replace public files.
     for ($attempt = 0; $attempt -lt 5; $attempt++) {
         $release = Read-Release $Tag
         if ($release.tag_name -cne $Tag -or $release.target_commitish -cne $ExpectedCommit) { throw 'Published release metadata does not match the intended commit.' }
         if (!$release.draft) {
+            if ((Test-ReleasePrerelease $release) -ne $expectedPrerelease) { throw 'Published release prerelease state does not match the intended release channel.' }
             # Publication and git-ref visibility may become observable at different
             # times. A confirmed HTTP 404 may consume this bounded read-back loop;
             # authentication errors and an actual mismatched commit still fail.
@@ -172,7 +178,8 @@ function Wait-PublishedRelease([string]$Tag, [string]$ExpectedCommit, [string[]]
 }
 
 function Publish-VoiceInputRelease {
-    if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Commit -notmatch '^[a-f0-9]{40}$' -or $Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release repository, commit, or version.' }
+    if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' -or $Commit -notmatch '^[a-f0-9]{40}$' -or $Version -notmatch '^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$') { throw 'Invalid release repository, commit, or version.' }
+    $isPrerelease = $Version.Contains('-')
     if (!(Test-Path $Notes)) { throw "Missing release notes: $Notes" }
     if ((Invoke-GitHubRead 'git/ref/heads/main').object.sha -cne $Commit) {
         Write-Host 'A newer commit is queued; skipping publication of this superseded build.'
@@ -185,11 +192,14 @@ function Publish-VoiceInputRelease {
     if ($null -eq $release) {
         $existingTag = Get-TagCommit $tag -AllowMissing
         if ($existingTag -and $existingTag -cne $Commit) { throw 'The existing version tag belongs to a different commit; choose a new version.' }
-        $null = Invoke-GitHubCommand @('release', 'create', $tag, '--repo', $Repository, '--draft', '--target', $Commit, '--title', "VoiceInput $Version", '--notes-file', $Notes)
+        $createArgs = @('release', 'create', $tag, '--repo', $Repository, '--draft', '--target', $Commit, '--title', "VoiceInput $Version", '--notes-file', $Notes)
+        if ($isPrerelease) { $createArgs += '--prerelease' }
+        $null = Invoke-GitHubCommand $createArgs
         $release = Read-Release $tag
     }
     if ($release.tag_name -cne $tag) { throw 'GitHub returned a different release tag.' }
     if (!$release.draft) {
+        if ((Test-ReleasePrerelease $release) -ne $isPrerelease) { throw 'Published release prerelease state does not match the intended release channel.' }
         $tagCommit = Get-TagCommit $tag
         if ($release.target_commitish -cne $tagCommit) { throw 'Published release metadata and tag commit differ.' }
         if ($tagCommit -cne $Commit) {
@@ -217,7 +227,9 @@ function Publish-VoiceInputRelease {
         }
         # Only a publication-script repair may advance a draft, and no existing
         # tag is rewritten. Check the result even when the edit response was lost.
-        $null = Invoke-GitHubCommand @('release', 'edit', $tag, '--repo', $Repository, '--draft', '--target', $Commit, '--notes-file', $Notes)
+        $repairArgs = @('release', 'edit', $tag, '--repo', $Repository, '--draft', '--target', $Commit, '--notes-file', $Notes)
+        if ($isPrerelease) { $repairArgs += '--prerelease' }
+        $null = Invoke-GitHubCommand $repairArgs
         $release = Read-Release $tag
         if (!$release.draft -or $release.target_commitish -cne $Commit) { throw 'Unable to verify the repaired draft target.' }
     }
@@ -235,7 +247,13 @@ function Publish-VoiceInputRelease {
     $release = Read-Release $tag
     Verify-RemoteRelease $release $expected $Commit $ArtifactDirectory
     if (!$release.draft) { Wait-PublishedRelease $tag $Commit $expected $ArtifactDirectory; return }
-    $null = Invoke-GitHubCommand @('release', 'edit', $tag, '--repo', $Repository, '--draft=false', '--latest')
+    $publishArgs = if ($isPrerelease) {
+        @('release', 'edit', $tag, '--repo', $Repository, '--draft=false', '--prerelease', '--latest=false')
+    }
+    else {
+        @('release', 'edit', $tag, '--repo', $Repository, '--draft=false', '--latest')
+    }
+    $null = Invoke-GitHubCommand $publishArgs
     Wait-PublishedRelease $tag $Commit $expected $ArtifactDirectory
 }
 

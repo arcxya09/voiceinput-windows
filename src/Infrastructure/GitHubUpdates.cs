@@ -26,14 +26,15 @@ public sealed class GitHubUpdates : IDisposable
         client.DefaultRequestHeaders.UserAgent.ParseAdd("VoiceInput-Updater/2.2.0");
     }
     public static Version? ParseTag(string? tag) => tag != null && Regex.IsMatch(tag, @"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z") && Version.TryParse(tag[1..], out var version) ? version : null;
-    public static GitHubRelease? ParseRelease(string json, Version current, bool portable = false)
+    public static GitHubRelease? ParseRelease(string json, Version current, bool portable = false, bool currentIsPrerelease = false)
     {
         using var document = JsonDocument.Parse(json);
         var root = document.RootElement;
         if (root.GetProperty("draft").GetBoolean() || root.GetProperty("prerelease").GetBoolean()) return null;
         string tag = root.GetProperty("tag_name").GetString() ?? "";
         var version = ParseTag(tag);
-        if (version == null || version <= new Version(current.Major, current.Minor, Math.Max(0, current.Build))) return null;
+        var baseline = new Version(current.Major, current.Minor, Math.Max(0, current.Build));
+        if (version == null || (currentIsPrerelease ? version < baseline : version <= baseline)) return null;
         string name = portable ? $"VoiceInput-Portable-x64-{version.ToString(3)}.zip" : $"VoiceInput-Setup-{version.ToString(3)}.exe";
         JsonElement Asset(string filename)
         {
@@ -93,10 +94,10 @@ public sealed class GitHubUpdates : IDisposable
         }
         return Encoding.UTF8.GetString(output.ToArray());
     }
-    public async Task<GitHubRelease?> CheckAsync(Version current, CancellationToken token, bool portable = false)
+    public async Task<GitHubRelease?> CheckAsync(Version current, CancellationToken token, bool portable = false, bool currentIsPrerelease = false)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token); timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        try { return ParseRelease(await TextAsync(new(LatestUrl), 2 * 1024 * 1024, timeout.Token), current, portable); }
+        try { return ParseRelease(await TextAsync(new(LatestUrl), 2 * 1024 * 1024, timeout.Token), current, portable, currentIsPrerelease); }
         catch (HttpRequestException e) when (e.StatusCode == HttpStatusCode.NotFound) { return null; }
     }
     public static string ReadChecksum(string content, string name)

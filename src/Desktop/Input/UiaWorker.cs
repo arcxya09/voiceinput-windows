@@ -7,7 +7,7 @@ namespace RealtimeTranscription.Desktop.Input;
 
 internal record UiaRequest(string Operation, long Window = 0, long Focus = 0, uint Thread = 0,
     uint Process = 0, string? Text = null, uint ClipboardSequence = 0);
-internal record UiaResponse(string Code, uint? ClipboardSequence = null, string Framework = "");
+internal record UiaResponse(string Code, uint? ClipboardSequence = null, string Framework = "", string? Text = null);
 
 // The same executable hosts one hidden worker. Only target metadata and the final
 // text to copy are sent here; no audio or credentials. Requests are never logged.
@@ -64,6 +64,59 @@ public static class UiaWorker
         }
         if (request.Operation == "Inspect")
             return Inspect(new(new IntPtr(request.Window), new IntPtr(request.Focus), request.Thread, request.Process));
+        if (request.Operation == "ReadAnchor")
+            return ReadAnchor(new(new IntPtr(request.Window), new IntPtr(request.Focus), request.Thread, request.Process));
+        return new("Unavailable");
+    }
+
+    // Bounded (<= 256 chars), zero-admin local anchor readback for post-delivery user edit learning.
+    // Never reads password controls and never pulls DocumentRange.GetText(-1).
+    private static UiaResponse ReadAnchor(NativeTarget native)
+    {
+        if (Win32.ObserveWindow(native) != FocusObservation.Stable) return new("Unavailable");
+        if (native.Focus != IntPtr.Zero && Win32.EditIsPassword(native.Focus)) return new("PasswordBlocked");
+        var element = AutomationElement.FocusedElement;
+        if (element == null || !BelongsToTarget(element, native)) return new("Unavailable");
+        try
+        {
+            if (element.Current.IsPassword) return new("PasswordBlocked");
+        }
+        catch { return new("Unavailable"); }
+
+        try
+        {
+            if (element.TryGetCurrentPattern(TextPattern.Pattern, out var tpObj) && tpObj is TextPattern textPattern)
+            {
+                var selection = textPattern.GetSelection();
+                if (selection is { Length: > 0 } && selection[0] != null)
+                {
+                    var range = selection[0].Clone();
+                    try { range.ExpandToEnclosingUnit(System.Windows.Automation.Text.TextUnit.Paragraph); }
+                    catch
+                    {
+                        try { range.ExpandToEnclosingUnit(System.Windows.Automation.Text.TextUnit.Line); }
+                        catch { return new("Unavailable"); }
+                    }
+                    string snippet = range.GetText(PostDeliveryLearning.MaxAnchorReadChars) ?? "";
+                    if (snippet.Length > 0 && Win32.ObserveWindow(native) == FocusObservation.Stable)
+                        return new("Ready", Text: JsonCodec.Take(snippet, PostDeliveryLearning.MaxAnchorReadChars));
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (element.TryGetCurrentPattern(ValuePattern.Pattern, out var vpObj) && vpObj is ValuePattern valuePattern
+                && !valuePattern.Current.IsReadOnly)
+            {
+                string val = valuePattern.Current.Value ?? "";
+                if (val.Length is > 0 and <= 512 && Win32.ObserveWindow(native) == FocusObservation.Stable)
+                    return new("Ready", Text: JsonCodec.Take(val, PostDeliveryLearning.MaxAnchorReadChars));
+            }
+        }
+        catch { }
+
         return new("Unavailable");
     }
     // Delivery-time check of the element focused now, which may differ from the

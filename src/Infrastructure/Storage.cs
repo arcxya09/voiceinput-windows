@@ -118,13 +118,23 @@ public sealed partial class MemoryRepository : IAsyncDisposable
     {
         if (!initializing && !IsAvailable) throw new InvalidOperationException("本地记忆尚未成功初始化，已暂停数据库读写；听写结果仍可复制。");
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, DefaultTimeout = 1, Pooling = true }.ToString());
+        var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = path, Mode = SqliteOpenMode.ReadWriteCreate, DefaultTimeout = 3, Pooling = true }.ToString());
         try
         {
             c.Open();
-            using var pragma = c.CreateCommand(); pragma.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=1000; PRAGMA secure_delete=ON;"; pragma.ExecuteNonQuery(); return c;
+            using var pragma = c.CreateCommand(); pragma.CommandText = "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=3000; PRAGMA secure_delete=ON;"; pragma.ExecuteNonQuery(); return c;
         }
         catch { c.Dispose(); throw; }
+    }
+    private static bool IsTransientBusy(Exception e) => e is SqliteException se && se.SqliteErrorCode is 5 or 6;
+    private static T RunWithBusyRetry<T>(Func<T> action)
+    {
+        int[] delays = [40, 120, 280];
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return action(); }
+            catch (Exception e) when (attempt < delays.Length && IsTransientBusy(e)) { Thread.Sleep(delays[attempt]); }
+        }
     }
     public Task InitializeAsync() => WriteAsync(c =>
     {
@@ -139,6 +149,7 @@ CREATE INDEX IF NOT EXISTS segments_session ON segments(session,task_order,sente
 CREATE TABLE IF NOT EXISTS terms(id TEXT PRIMARY KEY, scope TEXT NOT NULL, revision INTEGER NOT NULL, payload BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS terms_scope ON terms(scope);
 CREATE TABLE IF NOT EXISTS domain_profiles(project TEXT PRIMARY KEY,payload BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS habit_profiles(project TEXT PRIMARY KEY,payload BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS tombstones(kind TEXT NOT NULL,id TEXT NOT NULL, PRIMARY KEY(kind,id));
 CREATE TABLE IF NOT EXISTS suppression(id TEXT PRIMARY KEY, scope TEXT NOT NULL,payload BLOB NOT NULL);
@@ -153,6 +164,7 @@ CREATE TABLE IF NOT EXISTS term_observations(term TEXT NOT NULL REFERENCES terms
 CREATE INDEX IF NOT EXISTS term_observations_project ON term_observations(project,term,session);
 CREATE INDEX IF NOT EXISTS term_observations_segment ON term_observations(segment);
 CREATE INDEX IF NOT EXISTS term_observations_session ON term_observations(session);
+CREATE TABLE IF NOT EXISTS term_stats_archive(project TEXT NOT NULL,term TEXT NOT NULL REFERENCES terms(id) ON DELETE CASCADE,uses INTEGER NOT NULL,corrections INTEGER NOT NULL,usage_score REAL NOT NULL,correction_score REAL NOT NULL,last_used TEXT,last_corrected TEXT,PRIMARY KEY(project,term));
 PRAGMA user_version=3;
 """; command.ExecuteNonQuery();
         MergeDuplicateTerms(c);
@@ -170,7 +182,16 @@ PRAGMA user_version=3;
     {
         await foreach (var work in writes.Reader.ReadAllAsync())
         {
-            try { using var connection = Open(work.Initialize); work.Run(connection); work.Done.TrySetResult(); }
+            try
+            {
+                RunWithBusyRetry(() =>
+                {
+                    using var connection = Open(work.Initialize);
+                    work.Run(connection);
+                    return true;
+                });
+                work.Done.TrySetResult();
+            }
             catch (Exception e) { if (work.Initialize) Volatile.Write(ref initialized, -1); work.Done.TrySetException(e); }
             finally { Interlocked.Decrement(ref queued); }
         }
@@ -235,13 +256,67 @@ PRAGMA user_version=3;
         if(cmd.ExecuteNonQuery()>0&&previous!=null&&(previous.Text!=term.Text||previous.Scope!=term.Scope))
         {
             using var clear=Command(c,"DELETE FROM term_observations WHERE term=$id",("$id",term.Id));clear.ExecuteNonQuery();
+            using var clearArchive=Command(c,"DELETE FROM term_stats_archive WHERE term=$id",("$id",term.Id));clearArchive.ExecuteNonQuery();
         }
     }
     public Task ImportTermsAsync(IReadOnlyList<TermData> batch) => WriteAsync(c=>{using var tx=c.BeginTransaction();foreach(var term in batch)SaveTerm(c,term);tx.Commit();});
     public Task SaveProjectAsync(Project project) => WriteAsync(c => { if (Dead(c,"project",project.Id)) throw new InvalidOperationException("项目已删除。"); using var cmd=Command(c,"INSERT INTO projects(id,revision,payload) VALUES($id,$v,$b) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload WHERE excluded.revision>=projects.revision",("$id",project.Id),("$v",project.Revision),("$b",Pack(project))); cmd.ExecuteNonQuery(); });
-    public Task<List<Project>> ProjectsAsync() => Task.Run(() => { using var c=Open(); using var cmd=Command(c,"SELECT payload FROM projects ORDER BY rowid"); using var r=cmd.ExecuteReader(); var list=new List<Project>(); while(r.Read())list.Add(Unpack<Project>((byte[])r[0])); return list; });
-    public Task<List<TermData>> TermsAsync(string scope) => Task.Run(() => { using var c=Open();return ReadTermsWithUsage(c,scope); });
-    public Task<HashSet<string>> SuppressedAsync(string scope) => Task.Run(() => { using var c=Open(); using var cmd=Command(c,"SELECT payload FROM suppression WHERE scope=$s OR scope='*'",("$s",scope)); using var r=cmd.ExecuteReader(); var list=new HashSet<string>(StringComparer.Ordinal); while(r.Read())list.Add(Unpack<string>((byte[])r[0])); return list; });
+    public Task<List<Project>> ProjectsAsync() => Task.Run(() => RunWithBusyRetry(() => { using var c=Open(); using var cmd=Command(c,"SELECT payload FROM projects ORDER BY rowid"); using var r=cmd.ExecuteReader(); var list=new List<Project>(); while(r.Read())list.Add(Unpack<Project>((byte[])r[0])); return list; }));
+    public Task<List<TermData>> TermsAsync(string scope) => Task.Run(() => RunWithBusyRetry(() => { using var c=Open();return ReadTermsWithUsage(c,scope); }));
+    public Task<HashSet<string>> SuppressedAsync(string scope) => Task.Run(() => RunWithBusyRetry(() => ReadSuppressed(c: null, scope)));
+    private HashSet<string> ReadSuppressed(SqliteConnection? c, string scope)
+    {
+        bool owns = c == null;
+        var conn = c ?? Open();
+        try
+        {
+            using var cmd = Command(conn, "SELECT payload FROM suppression WHERE scope=$s OR scope='*'", ("$s", scope));
+            using var r = cmd.ExecuteReader();
+            var list = new HashSet<string>(StringComparer.Ordinal);
+            while (r.Read()) list.Add(Unpack<string>((byte[])r[0]));
+            return list;
+        }
+        finally { if (owns) conn.Dispose(); }
+    }
+    private UserHabitProfile ReadHabitProfile(SqliteConnection c, string project)
+    {
+        using var cmd = Command(c, "SELECT payload FROM habit_profiles WHERE project=$p", ("$p", project));
+        return cmd.ExecuteScalar() is byte[] bytes ? Unpack<UserHabitProfile>(bytes) : new UserHabitProfile { ProjectId = project };
+    }
+    public Task<UserHabitProfile> HabitProfileAsync(string project) => Task.Run(() => RunWithBusyRetry(() => { using var c = Open(); return ReadHabitProfile(c, project); }));
+    public Task SaveHabitProfileAsync(UserHabitProfile profile) => WriteAsync(c =>
+    {
+        if (Dead(c, "project", profile.ProjectId)) return;
+        SaveHabitProfile(c, profile);
+    });
+    private void SaveHabitProfile(SqliteConnection c, UserHabitProfile profile)
+    {
+        using var cmd = Command(c, "INSERT INTO habit_profiles(project,payload) VALUES($p,$b) ON CONFLICT(project) DO UPDATE SET payload=excluded.payload",
+            ("$p", profile.ProjectId), ("$b", Pack(profile)));
+        cmd.ExecuteNonQuery();
+    }
+    public Task ResetHabitProfileAsync(string project) => WriteAsync(c =>
+    {
+        using var cmd = Command(c, "DELETE FROM habit_profiles WHERE project=$p", ("$p", project));
+        cmd.ExecuteNonQuery();
+    });
+    public Task<(List<TermData> Terms, HashSet<string> Suppressed, List<TermData> ActiveCorrections, DomainProfile? DomainProfile, UserHabitProfile HabitProfile)> LoadLexiconBundleAsync(string project) =>
+        Task.Run(() => RunWithBusyRetry(() =>
+        {
+            using var c = Open();
+            using var tx = c.BeginTransaction(deferred: true);
+            var terms = ReadTermsWithUsage(c, project);
+            var suppressed = ReadSuppressed(c, project);
+            var decisions = ReadAllCorrectionDecisions(c);
+            var termMap = ReadTermsCached(c, null).ToDictionary(t => t.Id);
+            var status = AnalyzeCorrectionDecisions(decisions, termMap, project);
+            var activeCorrections = decisions.Where(d => status[d.Id].Valid).Select(d => MappingTerm(d, termMap[d.TermId!]))
+                .DistinctBy(t => (t.Id, t.Alias, t.Text)).ToList();
+            var domain = ReadDomainProfile(c, project);
+            var habit = ReadHabitProfile(c, project);
+            tx.Commit();
+            return (terms, suppressed, activeCorrections, domain, habit);
+        }));
     public Task<List<SegmentData>> SegmentsAsync(string session) => Task.Run(() => { using var c=Open(); using var cmd=Command(c,"SELECT payload FROM segments WHERE session=$s ORDER BY task_order,sentence",("$s",session)); using var r=cmd.ExecuteReader(); var list=new List<SegmentData>(); while(r.Read())list.Add(Unpack<SegmentData>((byte[])r[0]) with { SaveState=SaveState.Saved }); return list; });
     public Task<List<MemoryHit>> SearchAsync(string? project, string query, DateTimeOffset? since, CancellationToken token) => Task.Run(() =>
     {
@@ -274,7 +349,7 @@ PRAGMA user_version=3;
     public Task SaveUsageAsync(UsageData data) => WriteAsync(c => { using var cmd=Command(c,"INSERT INTO usage(day,purpose,input,output,unknown,audio) VALUES($d,$p,$i,$o,$u,$a)",("$d",UtcDay(data.At)),("$p",data.Purpose),("$i",data.InputTokens),("$o",data.OutputTokens),("$u",data.Unknown?1:0),("$a",data.AudioSeconds));cmd.ExecuteNonQuery(); });
     public Task<List<UsageData>> UsageAsync() => Task.Run(() => { using var c=Open();using var cmd=Command(c,"SELECT day,purpose,SUM(input),SUM(output),SUM(unknown),SUM(audio) FROM usage GROUP BY day,purpose ORDER BY day DESC LIMIT 200");using var r=cmd.ExecuteReader();var list=new List<UsageData>();while(r.Read())list.Add(new(r.GetString(1),r.GetInt64(2),r.GetInt64(3),r.GetInt64(4)>0,DateTimeOffset.ParseExact(r.GetString(0),"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal),r.GetDouble(5)));return list; });
     private static void Tombstone(SqliteConnection c,string kind,string id){using var cmd=Command(c,"INSERT OR IGNORE INTO tombstones(kind,id) VALUES($k,$id)",("$k",kind),("$id",id));cmd.ExecuteNonQuery();}
-    public Task DeleteTermAsync(TermData term) => WriteAsync(c => { using var tx=c.BeginTransaction();Tombstone(c,"term",term.Id);UnlinkCorrectionTerm(c,term.Id);using(var cmd=Command(c,"DELETE FROM terms WHERE id=$id",("$id",term.Id)))cmd.ExecuteNonQuery();using(var cmd=Command(c,"INSERT OR REPLACE INTO suppression(id,scope,payload) VALUES($id,$s,$b)",("$id",term.Id),("$s",term.Scope),("$b",Pack(term.Key))))cmd.ExecuteNonQuery();tx.Commit(); });
+    public Task DeleteTermAsync(TermData term) => WriteAsync(c => { using var tx=c.BeginTransaction();Tombstone(c,"term",term.Id);UnlinkCorrectionTerm(c,term.Id);using(var cmd=Command(c,"DELETE FROM terms WHERE id=$id",("$id",term.Id)))cmd.ExecuteNonQuery();RemoveCachedTerm(term.Id);using(var cmd=Command(c,"INSERT OR REPLACE INTO suppression(id,scope,payload) VALUES($id,$s,$b)",("$id",term.Id),("$s",term.Scope),("$b",Pack(term.Key))))cmd.ExecuteNonQuery();tx.Commit(); });
     public Task DeleteSessionAsync(string id) => WriteAsync(c => DeleteSession(c,id));
     private void DeleteSession(SqliteConnection c,string id)
     {
@@ -292,11 +367,14 @@ PRAGMA user_version=3;
             var keep=term.Evidence.Where(e=>!remove(e)).ToList();
             bool inferred = term.PredictionHeardForm.Length > 0;
             if (term.Origin == "Extracted" && keep.Count == 0 ||
+                term.Origin == "AutoTrial" && term.State != TermState.Disabled && keep.Count == 0 ||
                 term.Origin == "Predicted" && term.State != TermState.Disabled && (keep.Count == 0 || inferred))
             {
                 Tombstone(c, "term", term.Id);
+                UnlinkCorrectionTerm(c, term.Id);
                 using var delete = Command(c, "DELETE FROM terms WHERE id=$id", ("$id", term.Id));
                 delete.ExecuteNonQuery();
+                RemoveCachedTerm(term.Id);
                 continue;
             }
             // A confirmed or disabled spelling is a user decision. Drop the
@@ -314,7 +392,7 @@ PRAGMA user_version=3;
         // Mark the project first, so delayed saves cannot recreate any of its sessions.
         await WriteAsync(c=>Tombstone(c,"project",project));
         while(sessions.Count>0){foreach(var s in sessions)await DeleteSessionAsync(s.Session.Id);sessions=await SearchAsync(project,"",null,CancellationToken.None);}
-        await WriteAsync(c=>{using var tx=c.BeginTransaction();using(var profile=Command(c,"DELETE FROM domain_profiles WHERE project=$p",("$p",project)))profile.ExecuteNonQuery();using(var cmd=Command(c,"DELETE FROM corrections WHERE project=$p",("$p",project)))cmd.ExecuteNonQuery();using(var cmd=Command(c,"DELETE FROM terms WHERE scope=$p",("$p",project)))cmd.ExecuteNonQuery();using(var cmd=Command(c,"DELETE FROM projects WHERE id=$p",("$p",project)))cmd.ExecuteNonQuery();using(var cmd=Command(c,"DELETE FROM suppression WHERE scope=$p",("$p",project)))cmd.ExecuteNonQuery();tx.Commit();});
+        await WriteAsync(c=>{using var tx=c.BeginTransaction();using(var profile=Command(c,"DELETE FROM domain_profiles WHERE project=$p",("$p",project)))profile.ExecuteNonQuery();using(var habit=Command(c,"DELETE FROM habit_profiles WHERE project=$p",("$p",project)))habit.ExecuteNonQuery();using(var stats=Command(c,"DELETE FROM term_stats_archive WHERE project=$p",("$p",project)))stats.ExecuteNonQuery();using(var cmd=Command(c,"DELETE FROM corrections WHERE project=$p",("$p",project)))cmd.ExecuteNonQuery();using(var cmd=Command(c,"DELETE FROM terms WHERE scope=$p",("$p",project)))cmd.ExecuteNonQuery();using(var cmd=Command(c,"DELETE FROM projects WHERE id=$p",("$p",project)))cmd.ExecuteNonQuery();using(var cmd=Command(c,"DELETE FROM suppression WHERE scope=$p",("$p",project)))cmd.ExecuteNonQuery();PruneTermCache(c);tx.Commit();});
     }
     public async Task RetainAsync(int? days,CancellationToken token=default,Func<string,Task>? onDeleted=null)
     {

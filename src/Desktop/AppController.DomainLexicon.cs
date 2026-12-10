@@ -35,7 +35,7 @@ public sealed partial class AppController
         var learned = active.Where(t => t.PredictionHeardForm.Length != 0).ToArray();
         var report = new StringBuilder($"最近分析：{profile.UpdatedAt.ToLocalTime():g}\n");
         report.AppendLine("当前项目的话题：" + string.Join("、", profile.Topics.Select(t => t.Name)));
-        report.AppendLine($"下轮识别将使用 {active.Length} 个 AI 热词，权重为 1。其中 {learned.Length} 个来自不同听写记录中的疑似误识。");
+        report.AppendLine($"下轮识别将使用 {active.Length} 个 AI 热词。其中 {learned.Length} 个来自不同听写记录中的疑似误识（权重 2–3），普通话题预测词权重保持 1。");
         foreach (var term in learned)
             report.AppendLine($"历史识别为「{term.PredictionHeardForm}」，下轮尝试「{term.Text}」（引用 {term.Evidence.Select(e => e.SessionId).Distinct().Count()} 次听写）。");
         var other = active.Where(t => t.PredictionHeardForm.Length == 0);
@@ -104,7 +104,11 @@ public sealed partial class AppController
             await Repository.ReserveTermBudgetAsync(reserve, Settings.DailyExtractionTokens, at, cancelled.Token);
             UsageData? actual = null; string json;
             try { json = await deepseek.CallAsync(DomainLexicon.Prompt, input, true, DomainLexicon.MaxTokens, "domain_lexicon", key, 30000, cancelled.Token, u => actual = u); }
-            finally { if (actual is { Unknown: false }) await Repository.SaveUsageAsync(new("term_budget", actual.InputTokens + actual.OutputTokens - reserve, 0, false, at)); }
+            finally
+            {
+                if (actual is { Unknown: false }) await Repository.SaveUsageAsync(new("term_budget", actual.InputTokens + actual.OutputTokens - reserve, 0, false, at));
+                else if (actual == null) await Repository.SaveUsageAsync(new("term_budget", -reserve, 0, false, at));
+            }
             cancelled.Token.ThrowIfCancellationRequested();
             var prediction = DomainLexicon.Parse(json, samples, project, DateTimeOffset.UtcNow);
             await knowledgeGate.WaitAsync(cancelled.Token);

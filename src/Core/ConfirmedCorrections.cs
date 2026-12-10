@@ -17,9 +17,10 @@ public record AppliedCorrectionRecord(string SegmentId, string CorrectedText, Li
 public static class ConfirmedCorrections
 {
     public const int MaxRecordedOccurrences = 4096;
-    private static readonly Regex Numbers = new(@"(?:(?:正|负|負|[+\-−±])[ \t]*)?(?:(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+\-−]?[0-9]+)?|[零〇一二三四五六七八九十百千万亿两]+(?:点[零〇一二三四五六七八九]+)?)", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex Numbers = new(@"(?:(?:正|负|負|(?<![A-Za-z0-9])[+\-−±])[ \t]*)?(?:(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+\-−]?[0-9]+)?|[零〇一二三四五六七八九十百千万亿两]+(?:点[零〇一二三四五六七八九]+)?)", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
     private static readonly Regex Relations = new(@"[不没无未非否]|n['’]t(?![A-Za-z])|(?<![A-Za-z])(?:cannot|not|no|never|without|neither|nor)(?![A-Za-z])", RegexOptions.Compiled | RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100));
     private static readonly Regex Quantities = new(@"大于等于|小于等于|不小于|不大于|不少于|不多于|大于|小于|等于|至少|至多|超过|低于|高于|正比|反比|增加|减少|升高|降低|上升|下降|平方|立方|次方|乘以|除以|加上|减去|分之|[正负負+\-−±<>≤≥≠=≈≃≲≳×÷^→←↔]|(?<![A-Za-z])(?:less than|greater than|at least|at most|positive|negative|squared|cubed)(?![A-Za-z])", RegexOptions.Compiled | RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(100));
+    private static readonly Regex TechnicalLexicalStems = new(@"(?<![A-Za-z])(?:[Cc]|[Gg]|clang|vc)\+\+|(?<=[A-Za-z0-9])-(?=[A-Za-z0-9])|正则化?|正交|正态|正弦|正向|正极|正定|负反馈|负极|负载|负压|负离子|非线性|非阻塞|非对称|非晶|非参数|非空|非模态|无监督|无损|无线|无源|无刷|无机|无锁|无状态|无服务器|不确定度|不变性|不动点|不定积分", RegexOptions.Compiled, TimeSpan.FromMilliseconds(100));
     // Match prefixes together with the unit: matching only the "安培" in both
     // "皮安培" and "飞安培" loses the change in magnitude. Symbols stay case-sensitive
     // (mA != MA), while spelled-out English names accept ordinary capitalization.
@@ -50,10 +51,25 @@ public static class ConfirmedCorrections
             // letters/digits cannot hide a changed unit or English negation. Match/output
             // text itself remains byte-for-byte as explicitly approved by the user.
             string before = original.Normalize(NormalizationForm.FormKC), after = corrected.Normalize(NormalizationForm.FormKC);
-            return Signature(Numbers, before).SequenceEqual(Signature(Numbers, after))
-                && Signature(Relations, before).SequenceEqual(Signature(Relations, after), StringComparer.OrdinalIgnoreCase)
-                && Signature(Quantities, before).SequenceEqual(Signature(Quantities, after), StringComparer.OrdinalIgnoreCase)
-                && Signature(Units, before).SequenceEqual(Signature(Units, after));
+            if (!Signature(Numbers, before).SequenceEqual(Signature(Numbers, after))
+                || !Signature(Units, before).SequenceEqual(Signature(Units, after)))
+                return false;
+
+            bool rawRelationsEqual = Signature(Relations, before).SequenceEqual(Signature(Relations, after), StringComparer.OrdinalIgnoreCase);
+            bool rawQuantitiesEqual = Signature(Quantities, before).SequenceEqual(Signature(Quantities, after), StringComparer.OrdinalIgnoreCase);
+            if (rawRelationsEqual && rawQuantitiesEqual) return true;
+
+            // Never permit cross-polarity stem swaps (e.g. 正... <-> 负.../非.../无...).
+            bool beforeHasPos = before.Contains('正'), afterHasPos = after.Contains('正');
+            bool beforeHasNeg = Relations.IsMatch(before) || before.IndexOfAny(['负', '負']) >= 0;
+            bool afterHasNeg = Relations.IsMatch(after) || after.IndexOfAny(['负', '負']) >= 0;
+            if ((beforeHasPos && afterHasNeg && !afterHasPos) || (beforeHasNeg && afterHasPos && !beforeHasPos))
+                return false;
+
+            string beforeSemantic = TechnicalLexicalStems.Replace(before, "技");
+            string afterSemantic = TechnicalLexicalStems.Replace(after, "技");
+            return (rawRelationsEqual || Signature(Relations, beforeSemantic).SequenceEqual(Signature(Relations, afterSemantic), StringComparer.OrdinalIgnoreCase))
+                && (rawQuantitiesEqual || Signature(Quantities, beforeSemantic).SequenceEqual(Signature(Quantities, afterSemantic), StringComparer.OrdinalIgnoreCase));
         }
         catch (RegexMatchTimeoutException) { return false; }
     }
@@ -138,6 +154,8 @@ public static class ConfirmedCorrections
     }
 
     private static bool LatinWord(char c) => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9' or '_' or '-' or '+' or '#';
+    private static bool IsAsciiLetter(char c) => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z';
+    internal static bool IsAliasBoundary(string text, int start, int end) => WordBoundary(text, start, end);
     private static bool WordBoundary(string text, int start, int end) =>
         !(start > 0 && LatinWord(text[start]) && LatinWord(text[start - 1]))
         && !(end < text.Length && LatinWord(text[end - 1]) && LatinWord(text[end]));
@@ -156,16 +174,22 @@ public static class ConfirmedCorrections
                 int run = 1;
                 while (i + run < text.Length && text[i + run] == text[i]) run++;
                 if (text[i] == '~' && run < 3) continue;
+                if (text[i] == '$' && run == 1 && IsCurrencyAmount(text, i)) continue;
                 string marker = new(text[i], run);
                 int close = FindClose(text, marker, i + run);
+                if (text[i] == '$' && run == 1 && close < 0) continue;
                 end = close < 0 ? text.Length : close + run;
             }
             else
             {
                 char close = text[i] switch { '"' => '"', '“' => '”', '‘' => '’', '「' => '」', '『' => '』', '(' => ')', '（' => '）', '[' => ']', '\'' => '\'', _ => '\0' };
                 if (close == '\0') continue;
-                // An apostrophe inside an English word does not start a quoted span.
-                if (text[i] == '\'' && i > 0 && i + 1 < text.Length && char.IsLetterOrDigit(text[i - 1]) && char.IsLetterOrDigit(text[i + 1])) continue;
+                // An apostrophe inside an English word (don't) or a trailing English plural possessive (users')
+                // does not start a quoted span.
+                if (text[i] == '\'' && i > 0 && (
+                    (i + 1 < text.Length && char.IsLetterOrDigit(text[i - 1]) && char.IsLetterOrDigit(text[i + 1]))
+                    || ((text[i - 1] is 's' or 'S') && i >= 2 && IsAsciiLetter(text[i - 2]) && (i + 1 == text.Length || !IsAsciiLetter(text[i + 1])))))
+                    continue;
                 int at;
                 if (text[i] is '(' or '（' or '[')
                 {
@@ -185,6 +209,16 @@ public static class ConfirmedCorrections
             i = end - 1;
         }
         return mask;
+    }
+
+    private static bool IsCurrencyAmount(string text, int dollarIndex)
+    {
+        int p = dollarIndex + 1;
+        while (p < text.Length && text[p] == ' ') p++;
+        if (p >= text.Length || !char.IsAsciiDigit(text[p])) return false;
+        while (p < text.Length && (char.IsAsciiDigit(text[p]) || (text[p] is '.' or ',' && p + 1 < text.Length && char.IsAsciiDigit(text[p + 1])))) p++;
+        if (p < text.Length && text[p] is 'k' or 'K' or 'm' or 'M' or 'b' or 'B' && (p + 1 == text.Length || !char.IsLetterOrDigit(text[p + 1]))) p++;
+        return p >= text.Length || text[p] != '$';
     }
     private static int FindClose(string text, string marker, int start)
     {

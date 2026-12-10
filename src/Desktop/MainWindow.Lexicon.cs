@@ -17,10 +17,42 @@ public partial class MainWindow
     private async void NextHotwords_Click(object sender,RoutedEventArgs e)
     {
         var chosen=controller.NextHotwords();
-        await Dialogs.TextAsync(this,"下一轮热词",$"下一轮将提交 {chosen.Count} 个热词。只选择已启用词条，最多 200 个，其中动态预测词最多 20 个。\n"+
-            (controller.Settings.DynamicLexicon?"个人词按权重、使用和纠正等排序；预测词按近期话题和预计识别难度选择，权重保持 1。":"动态调整已关闭，使用手动权重。")+
-            "\n统计按当前项目的不同会话计数，修改与删除来源会更新统计。\n\n"+string.Join("\n",chosen.Select((t,i)=>$"{i+1}. {t.Text}    实际权重 {t.Weight}    使用 {t.UsageCount} / 人工纠正 {t.CorrectionCount}")));
+        await Dialogs.TextAsync(this,"下一轮热词",$"下一轮将提交 {chosen.Count} 个热词（L0 活跃上限 200 个，含最多 25 个领域/易混/试用保底席位）。\n"+
+            (controller.Settings.DynamicLexicon?"L1 核心词与 L2 试用词按指数时间衰减热度公平竞争；跨会话实证易混词权重 2–3，普通扩展预测词权重 1，未置顶短英文缩写上限 3。":"动态调整已关闭，使用手动权重。")+
+            "\n统计按当前项目的不同会话计数，起录与上屏均从内存预编译快照 O(1) 直取。\n\n"+string.Join("\n",chosen.Select((t,i)=>$"{i+1}. [{t.TierLabel}] {t.Text}    实际权重 {t.Weight}    使用 {t.UsageCount} / 人工纠正 {t.CorrectionCount}")));
     }
+    private async void HabitReport_Click(object sender,RoutedEventArgs e)=>await Safe(async()=>
+    {
+        var h=controller.HabitProfile;
+        var activeFillers=h.ActiveStarterFillers();
+        var blockedFillers=h.BlockedFillers.OrderBy(x=>x).ToArray();
+        var lines=new List<string>
+        {
+            $"状态：{(controller.Settings.AdaptiveLearningEnabled ? "已启用（全程普通用户权限，不读取外部进程名）" : "已关闭")}",
+            $"摘要：{h.SummaryText}",
+            "",
+            $"1. 句末标点习惯：短句加句号指数计数 {h.ShortPeriodAdded:F1} / 删句号 {h.ShortPeriodRemoved:F1}；中短单句(13–26字)删句号 {h.MediumPeriodRemoved:F1} / 留句号 {h.MediumPeriodAdded:F1} → 当前自动省略句号上限：{h.EffectiveMaxOmitRunes()} 字",
+            $"2. 中英混排空格：加空格指数计数 {h.CjkLatinSpaceAdded:F1} / 删空格 {h.CjkLatinSpaceRemoved:F1}（需 ≥5 次且一致性 ≥80% 激活，自动排除 20ms/100mA/4H-SiC/A股 等紧贴量纲）",
+            $"3. 已激活本地瞬时清理口头禅：{(activeFillers.Length == 0 ? "仅内置「嗯，」「呃，」" : string.Join("、", activeFillers.Select(f => $"「{f}」")))}",
+            $"4. 已永久屏蔽的口头禅：{(blockedFillers.Length == 0 ? "无" : string.Join("、", blockedFillers.Select(f => $"「{f}」")))}"
+        };
+        if(activeFillers.Length>0)
+        {
+            if(await Dialogs.ConfirmAsync(this,"个人习惯画像",string.Join("\n",lines)+"\n\n是否屏蔽最近习得的口头禅自动清理项「"+activeFillers[^1]+"」？","永久屏蔽该项"))
+            {
+                await controller.BlockHabitFillerAsync(activeFillers[^1]);
+                RefreshVisibleVocabulary();
+            }
+            return;
+        }
+        await Dialogs.TextAsync(this,"个人习惯画像",string.Join("\n",lines));
+    });
+    private async void ResetHabitProfile_Click(object sender,RoutedEventArgs e)=>await Manage(async()=>
+    {
+        if(!await Dialogs.ConfirmAsync(this,"重置习惯画像","重置本项目的句末标点、中英混排空格与个人口头禅习惯统计？已有词库词条不受影响。","重置"))return;
+        await controller.ResetHabitProfileAsync();
+        RefreshVisibleVocabulary();
+    });
     private async void DomainRefresh_Click(object sender, RoutedEventArgs e) => await Safe(async () =>
     {
         var settings = controller.Settings;

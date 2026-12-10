@@ -39,6 +39,7 @@ public record AppSettings
     public bool AllowLearning { get; init; } = true;
     public bool AutoExtract { get; init; }
     public bool DomainLexiconEnabled { get; init; }
+    public bool AdaptiveLearningEnabled { get; init; } = true;
     public bool LearnCorrections { get; init; } = true;
     public bool UseLexicon { get; init; } = true;
     public bool DynamicLexicon { get; init; } = true;
@@ -169,13 +170,21 @@ public record TermData
     {
         "Predicted" when PredictionHeardForm.Length > 0 => "历史听写疑似误识 · 热词试用",
         "Predicted" => "AI 预测易错词 · 低权重试用",
+        "AutoTrial" => "原地改字/重说 · 沙箱试用",
+        "AutoPromoted" => "实证自动晋升 · 核心词",
         "Extracted" => "历史提取",
         "AiGenerated" => "AI 领域生成",
         "CorrectionLearning" => "已确认纠错",
         _ => "个人词条"
     };
+    [JsonIgnore] public string TierLabel => State == TermState.Disabled ? "已屏蔽"
+        : CompiledLexicon.IsTrialSandbox(this) ? "L2 试用沙箱"
+        : Pinned || Origin is "Manual" or "UserCorrection" ? "L1 核心 · 永久"
+        : "L1 核心";
     [JsonIgnore] public long UsageCount { get; init; }
     [JsonIgnore] public long CorrectionCount { get; init; }
+    [JsonIgnore] public double DecayedUsageScore { get; init; }
+    [JsonIgnore] public double DecayedCorrectionScore { get; init; }
     [JsonIgnore] public DateTimeOffset? LastUsedAt { get; init; }
     [JsonIgnore] public DateTimeOffset? LastCorrectedAt { get; init; }
     [JsonIgnore] public int SuggestedWeight => Lexicon.EffectiveWeight(this);

@@ -5,10 +5,12 @@ namespace RealtimeTranscription.Core;
 /// <summary>Only omit a redundant terminal full stop on a complete, short, single-clause input.</summary>
 public static class SmartPunctuation
 {
-    public static string Format(string text, IEnumerable<string>? protectedTerms = null)
+    public static string Format(string text, IEnumerable<string>? protectedTerms = null, UserHabitProfile? habit = null)
     {
+        int maxHanRunes = habit?.EffectiveMaxOmitRunes() ?? 12;
+        int maxLength = Math.Max(64, maxHanRunes * 3);
         // Bound work and keep long/multi-sentence text byte-for-byte unchanged.
-        if (text.Length is < 2 or > 64 || text[^1] is not ('。' or '.')) return text;
+        if (text.Length < 2 || text.Length > maxLength || text[^1] is not ('。' or '.')) return text;
         string body = text[..^1];
         if (body.Length == 0 || !body.Any(char.IsLetter) ||
             body.Any(c => "。.!！?？，,、；;：:\r\n…".Contains(c))) return text;
@@ -17,7 +19,7 @@ public static class SmartPunctuation
         bool han = body.Any(c => c is >= '\u3400' and <= '\u9fff');
         if (han)
         {
-            if (JsonCodec.Count(body) > 12) return text;
+            if (maxHanRunes <= 0 || JsonCodec.Count(body) > maxHanRunes) return text;
         }
         else
         {

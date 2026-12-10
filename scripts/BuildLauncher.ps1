@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version
+    [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?$')][string]$Version
 )
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -19,7 +19,9 @@ $developerShell = Join-Path ([string]$visualStudio) 'Common7/Tools/Microsoft.Vis
 Import-Module $developerShell
 Enter-VsDevShell -VsInstallPath ([string]$visualStudio) -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
 
-$versionParts = $Version.Split('.') | ForEach-Object { [int]$_ }
+$coreVersion = ($Version -split '-', 2)[0]
+$fileFlags = if ($Version.Contains('-')) { '0x2L' } else { '0x0L' }
+$versionParts = $coreVersion.Split('.') | ForEach-Object { [int]$_ }
 if (@($versionParts | Where-Object { $_ -gt 65535 }).Count) { throw 'The native executable version components must fit in 16 bits.' }
 $nativeVersion = ($versionParts -join ',') + ',0'
 $icon = (Join-Path $root 'src/Desktop/Assets/AppIcon.ico').Replace('\','/')
@@ -30,7 +32,7 @@ $resources = @"
  FILEVERSION $nativeVersion
  PRODUCTVERSION $nativeVersion
  FILEFLAGSMASK 0x3fL
- FILEFLAGS 0x0L
+ FILEFLAGS $fileFlags
  FILEOS 0x40004L
  FILETYPE 0x1L
  FILESUBTYPE 0x0L
@@ -41,7 +43,7 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "VoiceInput"
       VALUE "FileDescription", "VoiceInput"
-      VALUE "FileVersion", "$Version.0"
+      VALUE "FileVersion", "$coreVersion.0"
       VALUE "InternalName", "VoiceInput"
       VALUE "OriginalFilename", "VoiceInput.exe"
       VALUE "ProductName", "VoiceInput"
@@ -60,7 +62,7 @@ $objFile = Join-Path $intermediate 'VoiceInput.obj'
 $exeFile = Join-Path $output 'VoiceInput.exe'
 $manifest = Join-Path $intermediate 'VoiceInput.manifest'
 [IO.File]::WriteAllText($rcFile, $resources, [Text.UTF8Encoding]::new($false))
-$manifestText = [IO.File]::ReadAllText((Join-Path $root 'src/Launcher/launcher.manifest')).Replace('@VERSION@', "$Version.0")
+$manifestText = [IO.File]::ReadAllText((Join-Path $root 'src/Launcher/launcher.manifest')).Replace('@VERSION@', "$coreVersion.0")
 [IO.File]::WriteAllText($manifest, $manifestText, [Text.UTF8Encoding]::new($false))
 & rc.exe /nologo /fo $resFile $rcFile
 if ($LASTEXITCODE -ne 0) { throw 'Compiling the native launcher icon and version resources failed.' }

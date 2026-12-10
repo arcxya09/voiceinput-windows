@@ -27,6 +27,8 @@ public partial class MainWindow
     // Automatic installs wait for this much keyboard and mouse silence, so a restart never lands mid-dictation.
     private static readonly TimeSpan AutoInstallInputIdle = TimeSpan.FromMinutes(3);
     private static Version CurrentVersion => typeof(Program).Assembly.GetName().Version ?? new Version(2, 2, 0);
+    internal static string DisplayVersion => AppController.DisplayVersion;
+    internal static bool IsPrereleaseBuild => DisplayVersion.Contains('-');
     private static string UpdatesDirectory => Path.Combine(Program.DataDirectory, "updates");
 
     [StructLayout(LayoutKind.Sequential)] private struct LastInputInfo { public uint Size; public uint Time; }
@@ -52,8 +54,10 @@ public partial class MainWindow
         portableRoot = updateKind == UpdateKind.Portable ? root : null;
         try { PortableUpdate.Cleanup(UpdatesDirectory, portableRoot, CurrentVersion); }
         catch (Exception error) { controller.Log.Write("Update", "CleanupFailed", exception: error); }
-        UpdateVersionText.Text = $"当前版本 {CurrentVersion.ToString(3)} · GitHub 正式版";
-        PaneVersionText.Text = $"语音输入 · {CurrentVersion.ToString(3)}";
+        UpdateVersionText.Text = IsPrereleaseBuild
+            ? $"当前版本 {DisplayVersion}（预发布版） · 检查并升级至 GitHub 正式版"
+            : $"当前版本 {DisplayVersion} · GitHub 正式版";
+        PaneVersionText.Text = $"语音输入 · {DisplayVersion}";
         UpdateModeText.Text = updateKind switch
         {
             UpdateKind.Installed => "安装版：新版校验通过后在后台静默安装，完成后自动重新打开 VoiceInput；设置、词库和历史记录保留。",
@@ -126,12 +130,14 @@ public partial class MainWindow
         bool download = false;
         try
         {
-            var release = await updateClient.CheckAsync(CurrentVersion, updateCancellation.Token, updateKind == UpdateKind.Portable);
+            var release = await updateClient.CheckAsync(CurrentVersion, updateCancellation.Token, updateKind == UpdateKind.Portable, IsPrereleaseBuild);
             if (shuttingDown) return;
             if (availableUpdate?.Tag != release?.Tag) downloadedUpdate = null;
             availableUpdate = release;
             string checkedAt = $"（检查于 {DateTime.Now:HH:mm}）";
-            UpdateStatusText.Text = release == null ? $"当前已是最新正式版本 {CurrentVersion.ToString(3)}{checkedAt}。" : downloadedUpdate != null ? $"{release.Tag} 已下载并校验，可安装并重启。" :
+            UpdateStatusText.Text = release == null
+                ? (IsPrereleaseBuild ? $"当前预发布版本 {DisplayVersion} 暂无更新的正式版本{checkedAt}。" : $"当前已是最新正式版本 {DisplayVersion}{checkedAt}。")
+                : downloadedUpdate != null ? $"{release.Tag} 已下载并校验，可安装并重启。" :
                 updateKind == UpdateKind.Unsupported ? $"发现新版 {release.Tag}，请点击“版本说明”下载。" : $"发现新版 {release.Tag}（{release.Size / 1048576d:F1} MB）。";
             // A manual check is an explicit request for the new version, so it downloads even with automatic download off.
             download = release != null && downloadedUpdate == null && updateKind != UpdateKind.Unsupported && (!automatic || controller.Settings.AutoDownloadUpdates);

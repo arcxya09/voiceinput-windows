@@ -228,10 +228,15 @@ internal static class InputDeliverySmoke
                     else { editor.BringToFront(); form.Activate(); editor.Focus(); }
                     if (request.Mode is "no-focus" or "caret-only")
                     {
+                        // Drain queued WinForms activation/focus messages before clearing focus
+                        // and creating the unowned HWND caret so post-dispatch message pumping
+                        // cannot tear down GUI_CARETBLINKING on headless CI runners.
+                        Forms.Application.DoEvents();
                         // Remove focus only from this disposable child process.
                         // Optionally leave only a visible, HWND-owned insertion caret.
                         form.ActiveControl = null;
                         _ = SetFocus(IntPtr.Zero);
+                        Forms.Application.DoEvents();
                         if (request.Mode == "caret-only" && (!CreateCaret(editor.Handle, IntPtr.Zero, 2, 14) || !ShowCaret(editor.Handle)))
                             throw new InvalidOperationException("Cannot expose the fixture's edit caret.");
                     }
@@ -407,8 +412,21 @@ internal static class InputDeliverySmoke
                     "A native command button was accepted as a text target.");
             }
             {
-                var prepared = await Query(new("Prepare", "caret-only", "原文", Start: 2));
-                var caret = Win32.Current();
+                Reply prepared = new("Pending");
+                NativeTarget? caret = null;
+                for (int attempt = 0; attempt < 5; attempt++)
+                {
+                    _ = SetForegroundWindow(new IntPtr(initial.Window));
+                    if (attempt > 0) await Task.Delay(40, token);
+                    prepared = await Query(new("Prepare", "caret-only", "原文", Start: 2));
+                    for (int poll = 0; poll < 10; poll++)
+                    {
+                        caret = Win32.Current();
+                        if (caret is { CaretOnly: true }) break;
+                        await Task.Delay(15, token);
+                    }
+                    if (prepared.Code == "Ready" && prepared.Focus == 0 && caret is { CaretOnly: true }) break;
+                }
                 Require(prepared.Code == "Ready" && prepared.Focus == 0 && caret is { CaretOnly: true }
                     && caret.Window == new IntPtr(prepared.Window) && caret.Process == prepared.Process,
                     "A visible edit caret in the active window could not be recovered without keyboard focus.");

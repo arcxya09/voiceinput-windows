@@ -84,14 +84,24 @@ public sealed partial class MemoryRepository
                 var old = existing.FirstOrDefault(t => Lexicon.SameWord(t.Text, candidate.Text));
                 if (candidate.PredictionHeardForm.Length > 0 && personal.Contains(Lexicon.WordKey(candidate.PredictionHeardForm))) continue;
                 if (blocked.Contains(Lexicon.WordKey(candidate.Text)) || global.Contains(Lexicon.WordKey(candidate.Text)) || old != null && (old.State == TermState.Disabled || old.Origin != "Predicted")) continue;
-                if (old == null && existing.Count >= 5000) continue;
-                var saved = candidate with { Id = old?.Id ?? candidate.Id, Revision = (old?.Revision ?? 0) + 1 };
+                var saved = candidate with
+                {
+                    Id = old?.Id ?? candidate.Id,
+                    Revision = (old?.Revision ?? 0) + 1,
+                    Evidence = CompiledLexicon.CapEvidence(candidate.Evidence, candidate.Text, trimQuotes: false)
+                };
                 SaveTerm(c, saved); existing.RemoveAll(t => t.Id == saved.Id); existing.Add(saved); active.Add(saved.Text); count++;
             }
-            // Keep a small inactive pool for inspection, but never let predictions grow without bound.
+            // Enforce L2 trial sandbox cap (<= 150) and 14-day idle TTL via unified metabolic eviction.
             foreach (var stale in existing.Where(t => t.Origin == "Predicted" && t.State != TermState.Disabled && !active.Contains(t.Text))
-                .OrderByDescending(t => t.UpdatedAt).Skip(100))
-            { using var delete = Command(c, "DELETE FROM terms WHERE id=$id", ("$id", stale.Id)); delete.ExecuteNonQuery(); }
+                .OrderByDescending(t => t.UpdatedAt).Skip(60))
+            {
+                Tombstone(c, "term", stale.Id);
+                using var delete = Command(c, "DELETE FROM terms WHERE id=$id", ("$id", stale.Id));
+                delete.ExecuteNonQuery();
+                RemoveCachedTerm(stale.Id);
+            }
+            EvictScopeOverflow(c, project, DateTimeOffset.UtcNow);
             var profile = prediction.Profile with { ActiveTerms = active };
             using var write = Command(c, "INSERT INTO domain_profiles(project,payload) VALUES($p,$b) ON CONFLICT(project) DO UPDATE SET payload=excluded.payload", ("$p", project), ("$b", Pack(profile)));
             write.ExecuteNonQuery(); token.ThrowIfCancellationRequested(); tx.Commit();

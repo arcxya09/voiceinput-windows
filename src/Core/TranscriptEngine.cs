@@ -43,7 +43,7 @@ public sealed partial class TranscriptEngine
         tasks.Add(taskId, new TaskState(++taskOrder, terms)); nextParagraph = taskOrder > 1;
     }
     public void Paragraph() => nextParagraph = true;
-    public ConfirmedCorrectionResult ApplyConfirmedCorrections(IReadOnlyList<TermData> approvedTerms)
+    public ConfirmedCorrectionResult ApplyConfirmedCorrections(IReadOnlyList<TermData> approvedTerms, AhoCorasickMatcher? matcher = null)
     {
         string original = TranscriptText.Render(Segments);
         if (appliedConfirmedCorrections || Session.WholePolishState != "None") return new(original, []);
@@ -72,7 +72,7 @@ public sealed partial class TranscriptEngine
             offset += segment.FinalText.Length;
             last = segment.FinalText[^1];
         }
-        var result = ConfirmedCorrections.Apply(original, approvedTerms, Session.ProjectId);
+        var result = matcher != null ? matcher.Scan(original, applyCorrections: true).Corrections : ConfirmedCorrections.Apply(original, approvedTerms, Session.ProjectId);
         var edits = result.Edits.Where(e => ranges.Any(r => !r.Segment.UserLocked && e.Start >= r.Start && e.Start + e.Length <= r.Start + r.Length)).ToArray();
         if (edits.Length == 0) return new(original, []);
         var changed = new List<SegmentData>();
