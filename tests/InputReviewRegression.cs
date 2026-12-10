@@ -93,6 +93,56 @@ internal static class InputReviewRegression
             var replies=await Task.WhenAll(Enumerable.Range(0,4).Select(n=>query.RunAsync(n.ToString(),TimeSpan.FromSeconds(2))));
             Check(created==1&&max==1&&replies.All(x=>x!=null)&&replies.Select(x=>x!.Generation).Distinct().Count()==1);
         });
+        await test("Qt窗口类、Qt辅助功能框架与ANSI窗口拒绝VK_PACKET直接键入并回退整段粘贴",()=>
+        {
+            foreach(string qtClass in new[]
+            {
+                "Qt51514QWindowIcon",
+                "Qt51513QWindowIcon",
+                "Qt5153QWindowToolSaveBits",
+                "Qt51514WxTrayIconMessageWindowClass",
+                "Qt5QWindowIcon",
+                "Qt5QWindowPopupDropShadowSaveBits",
+                "Qt6QWindowIcon",
+                "Qt680dCustomNsQWindowOwnDCIcon{12345678-1234-1234-1234-123456789abc}",
+                "QtQWindowIcon",
+                "QWindow",
+                "QWindowIcon",
+                "QWindowPopup",
+                "QWidget",
+                "QPopup"
+            })
+            {
+                Check(InputSafety.IsQtWindowClass(qtClass));
+                Check(InputSafety.UnicodePacketRefusal([qtClass],"",isWindowUnicode:true)=="QtUnicodePacket");
+                Check(InputSafety.UnicodePacketRefusal(["CustomChildControl",qtClass],"",isWindowUnicode:true)=="QtUnicodePacket");
+            }
+            Check(InputSafety.UnicodePacketRefusal(["CustomClassName"],"Qt",isWindowUnicode:true)=="QtUnicodePacket");
+            Check(InputSafety.UnicodePacketRefusal(["CustomClassName"],"qt",isWindowUnicode:true)=="QtUnicodePacket");
+            Check(InputSafety.UnicodePacketRefusal(["AnsiCustomEditor"],"",isWindowUnicode:false)=="AnsiWindow");
+            foreach(string unicodeEditorClass in new[]
+            {
+                "",
+                "Chrome_WidgetWin_1",
+                "Chrome_RenderWidgetHostHWND",
+                "MozillaWindowClass",
+                "CASCADIA_HOSTING_WINDOW_CLASS",
+                "Windows.UI.Input.InputSite.WindowClass",
+                "Microsoft.UI.Content.DesktopChildSiteBridge",
+                "WinUIDesktopWin32WindowClass",
+                "HwndWrapper[App;;1234]",
+                "WindowsForms10.Window.8.app.0.141b42a_r6_ad1",
+                "_WwG",
+                "EXCEL7",
+                "QuickTime",
+                "QTableHost"
+            })
+            {
+                Check(!InputSafety.IsQtWindowClass(unicodeEditorClass));
+                Check(InputSafety.UnicodePacketRefusal([unicodeEditorClass],"Chrome",isWindowUnicode:true)==null);
+            }
+            return Task.CompletedTask;
+        });
     }
     private sealed class FakeWorker(Func<string,CancellationToken,Task<string?>> reply):IIsolatedInputWorker
     {

@@ -34,7 +34,7 @@ public sealed class PhysicalHook(Action<PhysicalSignal> signal,Func<bool>? await
 }
 public static class TextDelivery
 {
-    public static string CaptureCode="Ready",SentText="",CopiedText="",DirectMode="Unsupported",TypedText="";
+    public static string CaptureCode="Ready",SentText="",CopiedText="",DirectMode="Unsupported",DirectUnsupportedDiagnostic="StubUnsupported",TypedText="";
     public static int Sends,Copies,CopyAttempts,Types,TypeAttempts;
     public static bool ReplaceClipboardDuringDirect, ClipboardBusy,BlockPaste,ClipboardChangesBeforePaste,PauseBeforeCopy,PauseBeforeSend;
     public static TaskCompletionSource CopyEntered=NewGate(),CopyRelease=NewGate(),SendEntered=NewGate(),SendRelease=NewGate(),CancellationObserved=NewGate();
@@ -74,7 +74,7 @@ public static class TextDelivery
         TypeAttempts++;
         if(Copies!=0)throw new Exception("Direct input must run before any clipboard write.");
         if(DirectMode=="Unsupported"||!valid()||token.IsCancellationRequested||Win32.Window!=FocusObservation.Stable)
-            return Task.FromResult(new DeliveryResult("Unsupported","未直接输入。") {Diagnostic="StubUnsupported"});
+            return Task.FromResult(new DeliveryResult("Unsupported","未直接输入。") {Diagnostic=DirectUnsupportedDiagnostic});
         Types++;TypedText=text;dispatched?.Invoke();
         if (ReplaceClipboardDuringDirect) Sequence++;
         return Task.FromResult(DirectMode=="Partial"
@@ -99,7 +99,7 @@ public static class TextDelivery
     }
     public static void Reset()
     {
-        CaptureCode="Ready";Sends=Copies=CopyAttempts=Types=TypeAttempts=0;SentText=CopiedText=TypedText="";DirectMode="Unsupported";ReplaceClipboardDuringDirect=ClipboardBusy=BlockPaste=ClipboardChangesBeforePaste=PauseBeforeCopy=PauseBeforeSend=false;Sequence=10;
+        CaptureCode="Ready";Sends=Copies=CopyAttempts=Types=TypeAttempts=0;SentText=CopiedText=TypedText="";DirectMode="Unsupported";DirectUnsupportedDiagnostic="StubUnsupported";ReplaceClipboardDuringDirect=ClipboardBusy=BlockPaste=ClipboardChangesBeforePaste=PauseBeforeCopy=PauseBeforeSend=false;Sequence=10;
         CopyEntered=NewGate();CopyRelease=NewGate();SendEntered=NewGate();SendRelease=NewGate();CancellationObserved=NewGate();
         Win32.Target=new(new IntPtr(11),new IntPtr(12),13,14);Win32.Window=Win32.Focus=FocusObservation.Stable;
     }

@@ -53,6 +53,32 @@ public static class InputSafety
     public static bool HasOtherModifier(int trigger, Func<int, bool> down)
         => new[] { 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5b, 0x5c }.Any(key => key != trigger && down(key));
 
+    // Qt's QWindowsKeyMapper records VK_PACKET (0xE7) in a static auto-repeat table;
+    // when Windows/TSF turns CJK fullwidth punctuation key-up (U+3000..U+30FF,
+    // U+FF00..U+FFEF) into VK_PROCESSKEY (0xE5), Qt drops the next character's
+    // WM_CHAR and repeats the cached punctuation. Qt registers classes as
+    // "Qt<version>[d][ns]QWindow..." (or custom "Qt<version>..." names), unprefixed
+    // "QWindow...", or Qt 4 "QWidget"/"QPopup".
+    public static bool IsQtWindowClass(string? className)
+    {
+        if (string.IsNullOrEmpty(className)) return false;
+        if (className is "QWidget" or "QPopup") return true;
+        if (className.StartsWith("QWindow", StringComparison.Ordinal)) return true;
+        if (!className.StartsWith("Qt", StringComparison.Ordinal) || className.Length <= 2) return false;
+        return char.IsAsciiDigit(className[2]) || className.Contains("QWindow", StringComparison.Ordinal);
+    }
+
+    // Decides whether a non-standard-Edit focus target must skip KEYEVENTF_UNICODE
+    // (VK_PACKET) typing and fall back to atomic whole-text paste.
+    public static string? UnicodePacketRefusal(IEnumerable<string?> windowClasses, string? uiaFramework, bool isWindowUnicode)
+    {
+        if (!isWindowUnicode) return "AnsiWindow";
+        if (string.Equals(uiaFramework, "Qt", StringComparison.OrdinalIgnoreCase)) return "QtUnicodePacket";
+        foreach (string? name in windowClasses)
+            if (IsQtWindowClass(name)) return "QtUnicodePacket";
+        return null;
+    }
+
     // Every batch may require three bounded accessibility queries and two short retries.
     // Include per-character yielding at Windows' coarse timer resolution, while
     // retaining the overall cap for a slow or unresponsive target.

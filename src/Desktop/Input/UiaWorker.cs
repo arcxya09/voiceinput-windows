@@ -7,7 +7,7 @@ namespace RealtimeTranscription.Desktop.Input;
 
 internal record UiaRequest(string Operation, long Window = 0, long Focus = 0, uint Thread = 0,
     uint Process = 0, string? Text = null, uint ClipboardSequence = 0);
-internal record UiaResponse(string Code, uint? ClipboardSequence = null);
+internal record UiaResponse(string Code, uint? ClipboardSequence = null, string Framework = "");
 
 // The same executable hosts one hidden worker. Only target metadata and the final
 // text to copy are sent here; no audio or credentials. Requests are never logged.
@@ -85,7 +85,9 @@ public static class UiaWorker
                    kind == ControlType.MenuItem || kind == ControlType.Slider || kind == ControlType.Hyperlink
                 ? "CommandControl" : "Ready";
         }
-        return Win32.Observe(native) == FocusObservation.Stable ? new(code) : new("Unavailable");
+        string framework = "";
+        try { framework = element.Current.FrameworkId ?? ""; } catch { }
+        return Win32.Observe(native) == FocusObservation.Stable ? new(code, Framework: framework) : new("Unavailable");
     }
     // Unknown capability is not proof that ordinary Ctrl+V is unsupported.
     // A writable ValuePattern also wins over a read-only TextPattern: some

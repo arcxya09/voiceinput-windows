@@ -34,6 +34,8 @@ internal static class Win32
     [DllImport("user32.dll")]public static extern bool GetGUIThreadInfo(uint thread,ref Gui info);
     [DllImport("user32.dll")]public static extern bool IsWindow(IntPtr hwnd);
     [DllImport("user32.dll")]public static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll")]public static extern bool IsWindowUnicode(IntPtr hwnd);
+    [DllImport("user32.dll")]public static extern IntPtr GetAncestor(IntPtr hwnd,uint flags);
     [DllImport("user32.dll")]internal static extern bool IsChild(IntPtr parent,IntPtr child);
     [DllImport("user32.dll")]public static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll",SetLastError=true)]public static extern uint SendInput(uint count,Input[] input,int size);
@@ -104,6 +106,26 @@ internal static class Win32
     {
         var name=new System.Text.StringBuilder(256);
         return GetClassName(hwnd,name,name.Capacity)>0?name.ToString():"";
+    }
+    public static IReadOnlyList<string> WindowChainClasses(NativeTarget current)
+    {
+        var classes = new List<string>(4);
+        IntPtr cursor = current.Focus;
+        for (int depth = 0; depth < 16 && cursor != IntPtr.Zero; depth++)
+        {
+            string name = ClassName(cursor);
+            if (name.Length > 0) classes.Add(name);
+            if (cursor == current.Window) return classes;
+            IntPtr parent = GetAncestor(cursor, 1); // GA_PARENT
+            if (parent == IntPtr.Zero || parent == cursor || (parent != current.Window && !IsChild(current.Window, parent))) break;
+            cursor = parent;
+        }
+        if (current.Window != IntPtr.Zero && current.Window != current.Focus)
+        {
+            string top = ClassName(current.Window);
+            if (top.Length > 0) classes.Add(top);
+        }
+        return classes;
     }
     // Window classes that implement the standard edit-control message contract,
     // including WinForms, Delphi and Notepad's RichEdit variants.
@@ -308,15 +330,17 @@ public static class TextDelivery
     // block input; a recognized disabled or read-only control does. Password
     // fields accept input like any other text box.
     private static async Task<string> InspectAsync(NativeTarget current, CancellationToken token, int timeoutMs = 600)
+        => (await InspectDetailAsync(current, token, timeoutMs)).Code;
+    private static async Task<(string Code, string Framework)> InspectDetailAsync(NativeTarget current, CancellationToken token, int timeoutMs = 600)
     {
-        if (InputIntegrity.Refusal(current) is { } access) return access;
-        if (!Win32.IsWindowEnabled(current.Focus)) return "Disabled";
+        if (InputIntegrity.Refusal(current) is { } access) return (access, "");
+        if (!Win32.IsWindowEnabled(current.Focus)) return ("Disabled", "");
         // Native edit styles are authoritative and need no out-of-process query.
         string windowClass = Win32.ClassName(current.Focus);
-        if (Win32.IsStandardEdit(windowClass)) return Win32.EditIsReadOnly(current.Focus) ? "ReadOnly" : "Ready";
-        if (Win32.IsNativeCommand(windowClass)) return "CommandControl";
+        if (Win32.IsStandardEdit(windowClass)) return (Win32.EditIsReadOnly(current.Focus) ? "ReadOnly" : "Ready", "");
+        if (Win32.IsNativeCommand(windowClass)) return ("CommandControl", "");
         var result = await Query(new("Inspect",current.Window.ToInt64(),current.Focus.ToInt64(),current.Thread,current.Process),token,timeoutMs:timeoutMs);
-        return result?.Code ?? "Unavailable";
+        return (result?.Code ?? "Unavailable", result?.Framework ?? "");
     }
     private static bool Modified()=>new[]{0x10,0x11,0x12,0x5b,0x5c}.Any(Win32.Down);
     private static async Task<bool> ModifiersReleasedAsync(CancellationToken token)
@@ -339,7 +363,7 @@ public static class TextDelivery
         if(!await ModifiersReleasedAsync(token))return NotTyped("ModifiersHeld");
         var current=await CurrentTargetAsync(target.Native,valid,token);
         if(current==null)return NotTyped("TargetChanged");
-        string inspection=await InspectAsync(current,token);
+        var (inspection,framework)=await InspectDetailAsync(current,token);
         if(inspection is "Disabled" or "ReadOnly" or "Restricted" or "AccessUnknown" or "CommandControl")return NotTyped("Target"+inspection);
         if(Win32.Composing(current.Focus))return NotTyped("Composing");
         if(!valid()||token.IsCancellationRequested)return NotTyped("Interrupted");
@@ -353,6 +377,9 @@ public static class TextDelivery
         // Line breaks and tabs are keys with application meanings (send a chat
         // message, move focus). Whole-text paste keeps them as text.
         if(text.Any(c=>c<0x20||c==0x7f))return NotTyped("ControlCharacters");
+        if(!Win32.IsWindow(current.Focus))return NotTyped("TargetChanged");
+        if(InputSafety.UnicodePacketRefusal(Win32.WindowChainClasses(current),framework,Win32.IsWindowUnicode(current.Focus)) is {} packetRefusal)
+            return NotTyped(packetRefusal);
         return await TypeUnicodeAsync(current,text,valid,token,dispatched);
     }
 
