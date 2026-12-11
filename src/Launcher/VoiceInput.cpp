@@ -125,6 +125,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR arguments, int)
     if (!started)
         return Fail(L"无法启动 VoiceInput。请完整解压便携包，或重新安装程序。", startError, quiet);
 
+    if (!quiet) AllowSetForegroundWindow(process.dwProcessId);
     CloseHandle(process.hThread);
     DWORD exitCode = ERROR_SUCCESS;
     if (waitForExit)

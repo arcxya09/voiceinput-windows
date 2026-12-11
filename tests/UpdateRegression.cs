@@ -449,6 +449,109 @@ internal static class UpdateRegression
             Check(GitHubUpdates.ParseRelease(v302, new(3, 0, 0, 0), currentIsPrerelease: false)?.Tag == "v3.0.2", "3.0.0 正式版应能直接升级至 v3.0.2");
             Check(GitHubUpdates.ParseRelease(v302, new(3, 0, 1, 0), currentIsPrerelease: false)?.Tag == "v3.0.2", "3.0.1 正式版应能自动无感升级至 v3.0.2");
             Check(GitHubUpdates.ParseRelease(v302, new(3, 0, 2, 0), currentIsPrerelease: false) == null, "3.0.2 正式版不应重复提示升级 v3.0.2");
+
+            string v303 = Metadata("v3.0.3");
+            Check(GitHubUpdates.ParseRelease(v303, new(3, 0, 0, 0), currentIsPrerelease: false)?.Tag == "v3.0.3", "3.0.0 正式版应能直接升级至 v3.0.3");
+            Check(GitHubUpdates.ParseRelease(v303, new(3, 0, 1, 0), currentIsPrerelease: false)?.Tag == "v3.0.3", "3.0.1 正式版应能直接升级至 v3.0.3");
+            Check(GitHubUpdates.ParseRelease(v303, new(3, 0, 2, 0), currentIsPrerelease: false)?.Tag == "v3.0.3", "3.0.2 正式版应能自动无感升级至 v3.0.3");
+            Check(GitHubUpdates.ParseRelease(v303, new(3, 0, 3, 0), currentIsPrerelease: false) == null, "3.0.3 正式版不应重复提示升级 v3.0.3");
+        });
+
+        await test("窗口焦点与Z序：3.0.3 设置窗口被遮挡时恢复顶层显示、不残留永久置顶且不打断自身浮层与最大化状态", () =>
+        {
+            if (OperatingSystem.IsWindows())
+            {
+            const int SwShowNoActivate = 4;
+            const int SwShowMinNoActive = 7;
+            const uint ExToolNoActivate = 0x08000080; // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            const uint ExTopmostToolNoActivate = 0x08000088; // + WS_EX_TOPMOST
+            const int WsPopupOverlapped = unchecked((int)0x80CF0000);
+            const int WsPopup = unchecked((int)0x80000000);
+
+            IntPtr target = IntPtr.Zero, cover = IntPtr.Zero, ownedPopup = IntPtr.Zero, topmostCapsule = IntPtr.Zero;
+            try
+            {
+                target = CreateTestWindow(ExToolNoActivate, "STATIC", "VI_TestTarget", WsPopupOverlapped, -18000, -18000, 260, 180, IntPtr.Zero);
+                cover = CreateTestWindow(ExToolNoActivate, "STATIC", "VI_TestCover", WsPopup, -18000, -18000, 260, 180, IntPtr.Zero);
+                ownedPopup = CreateTestWindow(ExToolNoActivate, "STATIC", "VI_TestOwned", WsPopup, -18000, -18000, 140, 120, target);
+                topmostCapsule = CreateTestWindow(ExTopmostToolNoActivate, "STATIC", "VI_TestCapsule", WsPopup, -18000, -18000, 160, 56, IntPtr.Zero);
+                Check(target != IntPtr.Zero && cover != IntPtr.Zero && ownedPopup != IntPtr.Zero && topmostCapsule != IntPtr.Zero,
+                    "应能创建隔离的屏幕外 Win32 窗口用于 Z 序回归验证");
+
+                _ = ShowTestWindow(target, SwShowNoActivate);
+                _ = ShowTestWindow(ownedPopup, SwShowNoActivate);
+                _ = ShowTestWindow(topmostCapsule, SwShowNoActivate);
+                Check(!RealtimeTranscription.Desktop.WindowForeground.IsCoveredByNonTopmostWindow(target),
+                    "胶囊置顶浮窗与自身拥有的弹窗/文件框不应被误判为外部遮挡窗口");
+
+                // Cover target with a normal (non-topmost) overlapping window.
+                _ = ShowTestWindow(cover, SwShowNoActivate);
+                _ = SetTestWindowPos(cover, IntPtr.Zero /* HWND_TOP */, 0, 0, 0, 0, 0x0013);
+                Check(RealtimeTranscription.Desktop.WindowForeground.IsCoveredByNonTopmostWindow(target),
+                    "普通窗口盖在已打开的设置窗口上方时必须被识别为被遮挡");
+
+                // 1. Direct click Z-order recovery lifts target above cover without leaving WS_EX_TOPMOST set.
+                bool raised = RealtimeTranscription.Desktop.WindowForeground.RaiseIfCoveredOnDirectClick(target, out _);
+                Check(raised && !RealtimeTranscription.Desktop.WindowForeground.IsCoveredByNonTopmostWindow(target),
+                    "点击被遮挡的设置窗口时应立即将其提升至覆盖窗口上方");
+                Check((GetTestWindowLongPtr(target, -20).ToInt64() & 0x8L) == 0,
+                    "提升 Z 序后不得在主窗口残留永久 WS_EX_TOPMOST 标志");
+
+                // 2. OpenManager / BringToFront recovers an already-visible covered window.
+                _ = SetTestWindowPos(cover, IntPtr.Zero /* HWND_TOP */, 0, 0, 0, 0, 0x0013);
+                Check(RealtimeTranscription.Desktop.WindowForeground.IsCoveredByNonTopmostWindow(target),
+                    "再次被其他窗口覆盖时应能检测到遮挡");
+                RealtimeTranscription.Desktop.WindowForeground.BringToFront(target, activate: false);
+                Check(!RealtimeTranscription.Desktop.WindowForeground.IsCoveredByNonTopmostWindow(target),
+                    "BringToFront 应能把已可见但被其他窗口盖住的设置窗口重新提到最上层");
+                Check((GetTestWindowLongPtr(target, -20).ToInt64() & 0x8L) == 0,
+                    "BringToFront 后不得残留永久 WS_EX_TOPMOST");
+
+                // 3. Minimized window is restored, while non-minimized state is not clobbered.
+                _ = ShowTestWindow(target, SwShowMinNoActive);
+                Check(IsTestWindowIconic(target), "最小化测试窗口应处于 Iconic 状态");
+                bool restoreCallbackCalled = false;
+                RealtimeTranscription.Desktop.WindowForeground.BringToFront(
+                    target,
+                    restoreMinimizedPresenter: () => restoreCallbackCalled = true,
+                    activate: false);
+                Check(!IsTestWindowIconic(target) && restoreCallbackCalled,
+                    "最小化状态下唤醒时应恢复窗口");
+
+                restoreCallbackCalled = false;
+                RealtimeTranscription.Desktop.WindowForeground.BringToFront(
+                    target,
+                    restoreMinimizedPresenter: () => restoreCallbackCalled = true,
+                    activate: false);
+                Check(!restoreCallbackCalled,
+                    "非最小化窗口（如正常或最大化但被其他窗口遮挡）唤醒时严禁误调 Restore 破坏最大化尺寸");
+            }
+            finally
+            {
+                if (topmostCapsule != IntPtr.Zero) _ = DestroyTestWindow(topmostCapsule);
+                if (ownedPopup != IntPtr.Zero) _ = DestroyTestWindow(ownedPopup);
+                if (cover != IntPtr.Zero) _ = DestroyTestWindow(cover);
+                if (target != IntPtr.Zero) _ = DestroyTestWindow(target);
+            }
+            }
+            return Task.CompletedTask;
         });
     }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "CreateWindowExW", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern IntPtr CreateTestWindow(uint exStyle, string className, string windowName, int style, int x, int y, int width, int height, IntPtr parent, IntPtr menu = default, IntPtr instance = default, IntPtr param = default);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "DestroyWindow")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool DestroyTestWindow(IntPtr window);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "ShowWindow")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool ShowTestWindow(IntPtr window, int command);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowPos")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool SetTestWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    private static extern IntPtr GetTestWindowLongPtr(IntPtr window, int index);
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "IsIconic")]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool IsTestWindowIconic(IntPtr window);
 }

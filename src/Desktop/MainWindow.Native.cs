@@ -31,7 +31,43 @@ public partial class MainWindow
         // A hidden startup can receive "Settings" before the first Loaded event.
         // Preserve that request when the content is first made visible.
         MainRoot.Loaded += (_, _) => { if (Navigation.SelectedItem == null) ShowPage(0); };
+        MainRoot.AddHandler(UIElement.PointerPressedEvent, new Microsoft.UI.Xaml.Input.PointerEventHandler(MainRoot_PointerPressed), handledEventsToo: true);
         InstallMinimumWindowSize();
+    }
+
+    private void BringMainWindowToFront()
+    {
+        IntPtr hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        WindowForeground.BringToFront(
+            hwnd,
+            showAppWindow: () => { if (!AppWindow.IsVisible) AppWindow.Show(); },
+            restoreMinimizedPresenter: () =>
+            {
+                if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+                    presenter.Restore();
+            },
+            activateWinUi: Activate);
+    }
+
+    private void MainRoot_PointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs args)
+        => EnsureRaisedOnDirectInteraction();
+
+    private void EnsureRaisedOnDirectInteraction()
+    {
+        if (IsShuttingDown || pickerOpen || !AppWindow.IsVisible) return;
+        IntPtr hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
+        if (WindowForeground.RaiseIfCoveredOnDirectClick(hwnd, out bool needsDeferredForeground))
+        {
+            MarkWindowFocused();
+            if (needsDeferredForeground)
+            {
+                UI(() =>
+                {
+                    if (!IsShuttingDown && !pickerOpen && AppWindow.IsVisible)
+                        WindowForeground.EnsureForegroundIfForeign(hwnd, Activate);
+                });
+            }
+        }
     }
 
     private double NativeScale()
@@ -47,6 +83,15 @@ public partial class MainWindow
     {
         mainWindowSubclass = (window, message, wParam, lParam, subclassId, reference) =>
         {
+            if (WindowForeground.OpenManagerMessage != 0 && message == WindowForeground.OpenManagerMessage)
+            {
+                if (!IsShuttingDown)
+                {
+                    if (pickerOpen) WindowForeground.BringToFront(window);
+                    else UI(OpenManager);
+                }
+                return IntPtr.Zero;
+            }
             nint result = MainDefSubclassProc(window, message, wParam, lParam);
             if (message == 0x0024 && lParam != IntPtr.Zero) // WM_GETMINMAXINFO
             {
@@ -56,6 +101,10 @@ public partial class MainWindow
                 limits.MinTrack.X = Math.Min((int)Math.Round(600 * dpi), Math.Max(1, work.Width - 16));
                 limits.MinTrack.Y = Math.Min((int)Math.Round(420 * dpi), Math.Max(1, work.Height - 16));
                 System.Runtime.InteropServices.Marshal.StructureToPtr(limits, lParam, false);
+            }
+            else if ((message is 0x0021 or 0x024B) && !IsShuttingDown && !pickerOpen && WindowForeground.IsCoveredByNonTopmostWindow(window))
+            {
+                UI(EnsureRaisedOnDirectInteraction);
             }
             return result;
         };

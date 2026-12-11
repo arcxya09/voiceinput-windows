@@ -214,9 +214,17 @@ public sealed class TrayMenuWindow : Window, IDisposable
     {
         if (closed || commandRunning || sender is not ButtonBase { Tag: TrayMenuCommand command }) return;
         commandRunning = true;
-        HideMenu();
+        // Keep foreground ownership while OpenManager activates MainWindow; hiding an unowned
+        // active popup first hands Win32 foreground back to the external window covering MainWindow.
+        bool activatesOwner = command is TrayMenuCommand.OpenManager or TrayMenuCommand.Settings or TrayMenuCommand.CheckUpdate;
+        if (activatesOwner) Volatile.Write(ref isOpen, 0);
+        else HideMenu();
         try { await execute(command); }
-        finally { commandRunning = false; }
+        finally
+        {
+            if (activatesOwner) HideMenu();
+            commandRunning = false;
+        }
     }
 
     private void Menu_KeyDown(object sender, KeyRoutedEventArgs args)
