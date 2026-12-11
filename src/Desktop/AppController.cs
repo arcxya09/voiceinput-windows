@@ -473,7 +473,7 @@ public sealed partial class AppController : IAsyncDisposable
         if(e.Event=="connection-failed"){LogEvent("RecognitionFailed",fields:[("Reason","ConnectionFailed")]);SetDiagnostic("AsrFailed",detail:e.Error);FailCapture(e.Error);_=StopAsync(true);return;}
         if(e.Event=="task-finished"){engine.SealTask(e.TaskId);Notify();return;}
         if(e.Event!="result-generated"||e.Heartbeat)return;
-        var previous=engine.Segments.FirstOrDefault(s=>s.TaskId==e.TaskId&&s.SentenceId==e.SentenceId);
+        var previous=engine.FindSegment(e.TaskId,e.SentenceId);
         if(e.Final&&previous?.AsrState!=AsrState.Confirmed)
         {
             if(captureAttempt is {} currentAttempt){currentAttempt.FinalEvents++;currentAttempt.ConfirmedTextSeen|=!string.IsNullOrWhiteSpace(e.Text);}
@@ -481,7 +481,10 @@ public sealed partial class AppController : IAsyncDisposable
         }
         if(previous?.AsrState!=AsrState.Confirmed&&(e.Final||e.Text.Length>0&&(previous==null||e.Text!=previous.PartialText)))lastProgress=Environment.TickCount64;
         engine.Receive(e,false,Settings.AutoParagraph,[],false);
-        if(engine.Segments.Count>=50000||engine.Segments.Sum(s=>(long)(s.RawText.Length+s.FinalText.Length+s.PartialText.Length)*2)>64*1024*1024){Status("本次会话达到容量上限，停止后可导出并开启新会话。");_=StopAsync(false);}
+        var currentSegments=engine.Segments;
+        long totalBytes=0;
+        for(int i=0;i<currentSegments.Count;i++){var seg=currentSegments[i];totalBytes+=(long)(seg.RawText.Length+seg.FinalText.Length+seg.PartialText.Length)*2;}
+        if(engine.SegmentCount>=50000||totalBytes>64*1024*1024){Status("本次会话达到容量上限，停止后可导出并开启新会话。");_=StopAsync(false);}
         Notify();
     });
     public Task StopAsync(bool pause,bool emergency=false)

@@ -8,15 +8,21 @@ public sealed partial class TranscriptEngine
     private sealed class TaskState(int order, string[] terms) { public int Order = order; public bool Sealed; public long? GapSince; public string[] Terms = terms; }
     private readonly Dictionary<string, TaskState> tasks = [];
     private readonly Dictionary<string, SegmentData> segments = [];
+    private readonly Dictionary<(string TaskId, int SentenceId), string> sentenceIndex = [];
     private readonly Dictionary<string, PolishWork> pending = [];
     private readonly HashSet<string> knownBeginnings = [], explicitParagraphs = [], automaticParagraphs = [];
     private readonly Func<long> clock;
+    private IReadOnlyList<SegmentData>? cachedSegments;
     private int taskOrder, sequence;
     private bool nextParagraph;
     private bool appliedConfirmedCorrections;
     public SessionData Session { get; private set; }
     public event Action<SegmentData>? Changed;
-    public IReadOnlyList<SegmentData> Segments => segments.Values.OrderBy(s => s.TaskOrder).ThenBy(s => s.SentenceId).ToArray();
+    public int SegmentCount => segments.Count;
+    public SegmentData? FindSegment(string taskId, int sentenceId)
+        => sentenceIndex.TryGetValue((taskId, sentenceId), out var id) && segments.TryGetValue(id, out var s) ? s : null;
+    public IReadOnlyList<SegmentData> Segments => cachedSegments ??=
+        Array.AsReadOnly(segments.Values.OrderBy(s => s.TaskOrder).ThenBy(s => s.SentenceId).ToArray());
     private readonly bool wholeTurn;
     public int Pending => pending.Count+(Session.WholePolishState=="Waiting"?1:0)+(Session.AsrReviewState=="Waiting"?1:0);
     public TranscriptEngine(SessionData session, Func<long>? clock = null,bool wholeTurn=false) { Session = session; this.clock = clock ?? (() => Environment.TickCount64); this.wholeTurn=wholeTurn; }
@@ -31,7 +37,7 @@ public sealed partial class TranscriptEngine
             var s = value with { SaveState = SaveState.Saved };
             if (s.OutputState is OutputState.Waiting or OutputState.Ready)
                 s = s.AsrState == AsrState.Confirmed ? s with { FinalText = s.RawText, OutputState = OutputState.Ready, Reason = "恢复原文" } : s with { AsrState = AsrState.Unresolved, OutputState = OutputState.Unresolved };
-            segments[s.Id] = s; taskOrder = Math.Max(taskOrder, s.TaskOrder); sequence = Math.Max(sequence, s.Sequence ?? 0);
+            StoreSegment(s); taskOrder = Math.Max(taskOrder, s.TaskOrder); sequence = Math.Max(sequence, s.Sequence ?? 0);
             tasks.TryAdd(s.TaskId, new TaskState(s.TaskOrder, []) { Sealed = true });
         }
         Publish();
@@ -119,7 +125,7 @@ public sealed partial class TranscriptEngine
     public PolishWork? Receive(AsrEvent e, bool polish, bool autoParagraph, string[] protectedTerms, bool previousContext)
     {
         if (!tasks.TryGetValue(e.TaskId, out var task) || task.Sealed || e.Heartbeat || e.SentenceId <= 0) return null;
-        var s = segments.Values.FirstOrDefault(s => s.TaskId == e.TaskId && s.SentenceId == e.SentenceId);
+        var s = FindSegment(e.TaskId, e.SentenceId);
         if (s?.AsrState == AsrState.Confirmed) return null;
         if (s == null)
         {
@@ -181,11 +187,29 @@ public sealed partial class TranscriptEngine
     }
     private void CheckGaps()
     {
-        foreach (var task in tasks.Where(t => !t.Value.Sealed))
+        var ordered = Segments;
+        foreach (var task in tasks)
         {
-            var list = segments.Values.Where(s => s.TaskId == task.Key).OrderBy(s => s.SentenceId).ToArray();
-            int lastFinal = list.Where(s => s.AsrState == AsrState.Confirmed).Select(s => s.SentenceId).DefaultIfEmpty(0).Max();
-            bool gap = lastFinal > 0 && (list.Count(s => s.SentenceId <= lastFinal) < lastFinal || list.Any(s => s.SentenceId < lastFinal && s.AsrState == AsrState.Partial));
+            if (task.Value.Sealed) continue;
+            int lastFinal = 0, countUpToFinal = 0;
+            bool hasEarlierPartial = false;
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                var seg = ordered[i];
+                if (seg.TaskId != task.Key) continue;
+                if (seg.AsrState == AsrState.Confirmed && seg.SentenceId > lastFinal) lastFinal = seg.SentenceId;
+            }
+            if (lastFinal > 0)
+            {
+                for (int i = 0; i < ordered.Count; i++)
+                {
+                    var seg = ordered[i];
+                    if (seg.TaskId != task.Key) continue;
+                    if (seg.SentenceId <= lastFinal) countUpToFinal++;
+                    if (seg.SentenceId < lastFinal && seg.AsrState == AsrState.Partial) hasEarlierPartial = true;
+                }
+            }
+            bool gap = lastFinal > 0 && (countUpToFinal < lastFinal || hasEarlierPartial);
             task.Value.GapSince = gap ? task.Value.GapSince ?? clock() : null;
         }
     }
@@ -256,15 +280,16 @@ public sealed partial class TranscriptEngine
     public void SetSaveState(string id, long revision, bool success)
     {
         if (!segments.TryGetValue(id, out var s) || s.Revision != revision) return;
-        segments[id] = s with { SaveState = success ? SaveState.Saved : SaveState.Failed };
+        StoreSegment(s with { SaveState = success ? SaveState.Saved : SaveState.Failed });
     }
     public void SetMemoryState(bool save)
     {
-        foreach (var pair in segments.ToArray()) if (pair.Value.SaveState == SaveState.Pending && !save) segments[pair.Key] = pair.Value with { SaveState = SaveState.NotRequested };
+        foreach (var pair in segments.ToArray()) if (pair.Value.SaveState == SaveState.Pending && !save) StoreSegment(pair.Value with { SaveState = SaveState.NotRequested });
     }
-    public void MarkPending(string id, bool save) { if (segments.TryGetValue(id, out var s)) segments[id] = s with { SaveState = save ? SaveState.Pending : SaveState.NotRequested }; }
+    public void MarkPending(string id, bool save) { if (segments.TryGetValue(id, out var s)) StoreSegment(s with { SaveState = save ? SaveState.Pending : SaveState.NotRequested }); }
     public void Learning(bool enabled) => Session = Session with { AllowLearning = enabled, LearningRevision = Session.Revision + 1, Revision = Session.Revision + 1 };
     public void UpdateSession(SessionData session) => Session = session;
     public void FinishAll() { foreach (var id in tasks.Keys.ToArray()) SealTask(id); foreach (var id in pending.Keys.ToArray()) Original(id, "停止后保留原文"); }
-    private void Put(SegmentData s) { segments[s.Id] = s; Changed?.Invoke(s); }
+    private void StoreSegment(SegmentData s) { segments[s.Id] = s; sentenceIndex[(s.TaskId, s.SentenceId)] = s.Id; cachedSegments = null; }
+    private void Put(SegmentData s) { StoreSegment(s); Changed?.Invoke(s); }
 }

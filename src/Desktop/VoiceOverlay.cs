@@ -10,10 +10,14 @@ using Windows.UI.ViewManagement;
 
 namespace RealtimeTranscription.Desktop;
 
-/// <summary>A native acrylic capsule that never activates or intercepts the target application's input.</summary>
+/// <summary>A compact translucent black capsule that never activates or intercepts the target application's input.</summary>
 public sealed class VoiceOverlay : Window
 {
-    private const double WidthDip = 360, HeightDip = 56, ShadowPaddingDip = 12, BottomMarginDip = 24;
+    internal const double WidthDip = 272, HeightDip = 36, ShadowPaddingDip = 4, BottomMarginDip = 24;
+    private static readonly SolidColorBrush DefaultForegroundBrush = Brush(244, 246, 250);
+    private static readonly SolidColorBrush DefaultMutedBrush = Brush(174, 185, 198);
+    private static readonly SolidColorBrush DefaultAccentBrush = Brush(104, 219, 186);
+    private static readonly SolidColorBrush DefaultWarningBrush = Brush(255, 202, 119);
     private readonly TextBlock title, preview, elapsed, warning, completion;
     private readonly TailPreviewPanel previewLine;
     private readonly Border root;
@@ -27,12 +31,17 @@ public sealed class VoiceOverlay : Window
     private readonly SubclassProc windowProc;
     private readonly IntPtr hwnd;
     private Storyboard? fade;
-    private IntPtr targetMonitor;
-    private long startedAt;
+    private IntPtr targetMonitor, positionedMonitor;
+    private Rect positionedWork;
+    private long startedAt, lastElapsedSeconds = -1;
+    private int lastMeterBucket = -1;
+    private bool lastMeterRecording, lastMeterVisible;
     private string previewSource = "", persistentWarning = "", currentStatus = "准备麦克风…";
+    private (string Status, string Preview, string Warning) lastAccessibleKey;
     private string? completionState;
     private bool positioning, dismissPending, closed, repositionQueued;
     private double accessibleWidthDip = WidthDip, accessibleHeightDip = HeightDip;
+    private double positionedWidthDip, positionedHeightDip, lastSideWidthDip = -1;
 
     internal bool HasAntialiasedAcrylic => capsule.HasAntialiasedAcrylic;
     internal bool IsUsingAcrylic => capsule.IsUsingAcrylic;
@@ -42,36 +51,33 @@ public sealed class VoiceOverlay : Window
     public VoiceOverlay()
     {
         Title = "VoiceInput";
-        var foreground = Brush(241, 245, 249);
-        var muted = Brush(157, 175, 193);
-        var accent = Brush(104, 219, 186);
         // Keep full status available to automation and the production event bridge.
         // The visible capsule has only one line; its centre is reserved for speech.
-        title = Label("OverlayStatus", 12, foreground);
+        title = Label("OverlayStatus", 11, DefaultForegroundBrush);
         title.Text = currentStatus;
         title.Visibility = Visibility.Collapsed;
-        preview = Label("OverlayPreview", 14, foreground);
+        preview = Label("OverlayPreview", 12, DefaultForegroundBrush);
         preview.TextAlignment = TextAlignment.Center;
         previewLine = new TailPreviewPanel(preview) { HorizontalAlignment = HorizontalAlignment.Stretch };
-        elapsed = Label("OverlayElapsed", 11, muted);
+        elapsed = Label("OverlayElapsed", 10, DefaultMutedBrush);
         elapsed.HorizontalAlignment = HorizontalAlignment.Right;
-        warning = Label("OverlayWarning", 10, Brush(255, 202, 119));
+        warning = Label("OverlayWarning", 10, DefaultWarningBrush);
         warning.Visibility = Visibility.Collapsed;
-        completion = Label("OverlayCompletion", 16, accent);
+        completion = Label("OverlayCompletion", 13, DefaultAccentBrush);
         completion.FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets");
         completion.Visibility = Visibility.Collapsed;
 
         // Equal columns keep recognized words on the true centreline.
-        row = new Grid { ColumnSpacing = 8 };
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+        row = new Grid { ColumnSpacing = 5 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(35) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(35) });
         var left = new Grid { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
-        var wave = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, Height = 18, VerticalAlignment = VerticalAlignment.Center };
+        var wave = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 2, Height = 14, VerticalAlignment = VerticalAlignment.Center };
         for (int i = 0; i < levels.Length; i++)
         {
-            levels[i] = new Border { Width = 3, Height = 4, CornerRadius = new CornerRadius(2),
-                Background = accent, VerticalAlignment = VerticalAlignment.Center, Opacity = .35 };
+            levels[i] = new Border { Width = 2.5, Height = 3, CornerRadius = new CornerRadius(1.25),
+                Background = DefaultAccentBrush, VerticalAlignment = VerticalAlignment.Center, Opacity = .4 };
             wave.Children.Add(levels[i]);
         }
         left.Children.Add(wave);
@@ -85,10 +91,10 @@ public sealed class VoiceOverlay : Window
         row.Children.Add(title);
         root = new Border
         {
-            Name = "OverlayRoot", RequestedTheme = ElementTheme.Default,
+            Name = "OverlayRoot", RequestedTheme = ElementTheme.Dark,
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(HeightDip / 2),
-            Margin = new Thickness(ShadowPaddingDip), Padding = new Thickness(20, 10, 20, 10),
+            Margin = new Thickness(ShadowPaddingDip), Padding = new Thickness(11, 4, 11, 4),
             Child = row, IsHitTestVisible = false
         };
         surface = new Grid { Name = "OverlayHost", Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
@@ -109,7 +115,7 @@ public sealed class VoiceOverlay : Window
         root.ActualThemeChanged += (_, _) => { if (!closed) ApplyAccessibility(); };
         windowProc = WindowProc;
         SetWindowSubclass(hwnd, windowProc, 1, 0);
-        root.Loaded += (_, _) => { Position(); UpdatePreview(); };
+        root.Loaded += (_, _) => { Position(force: true); UpdatePreview(); };
         uiSettings.TextScaleFactorChanged += SystemAppearanceChanged;
         uiSettings.ColorValuesChanged += SystemAppearanceChanged;
         hide.Tick += (_, _) => { hide.Stop(); FadeAndHide(); };
@@ -131,6 +137,7 @@ public sealed class VoiceOverlay : Window
         if (closed) return;
         targetMonitor = MonitorFromWindow(GetForegroundWindow(), 2);
         startedAt = Environment.TickCount64;
+        lastElapsedSeconds = -1;
         dismissPending = false;
         completionState = null;
         SetMeter(0, true);
@@ -141,21 +148,50 @@ public sealed class VoiceOverlay : Window
     public void SetMeter(float value, bool recording)
     {
         if (closed) return;
-        double level = recording && !dismissPending && float.IsFinite(value) ? Math.Clamp(value, 0, 1) : 0;
-        for (int i = 0; i < levels.Length; i++)
+        double clamped = recording && !dismissPending && float.IsFinite(value) ? Math.Clamp(value, 0, 1) : 0;
+        int bucket = (int)Math.Round(clamped * 100);
+        bool showBars = persistentWarning.Length == 0 && !dismissPending;
+        if (bucket != lastMeterBucket || recording != lastMeterRecording || showBars != lastMeterVisible)
         {
-            double shape = 1 - Math.Abs(i - 2) * .22;
-            levels[i].Height = 4 + 14 * level * shape;
-            levels[i].Opacity = recording ? .65 + .35 * level : .35;
-            levels[i].Visibility = persistentWarning.Length == 0 && !dismissPending ? Visibility.Visible : Visibility.Collapsed;
+            lastMeterBucket = bucket;
+            lastMeterRecording = recording;
+            lastMeterVisible = showBars;
+            double level = bucket / 100.0;
+            var visibility = showBars ? Visibility.Visible : Visibility.Collapsed;
+            for (int i = 0; i < levels.Length; i++)
+            {
+                double shape = 1 - Math.Abs(i - 2) * .22;
+                levels[i].Height = 3 + 10 * level * shape;
+                levels[i].Opacity = recording ? .65 + .35 * level : .4;
+                if (levels[i].Visibility != visibility) levels[i].Visibility = visibility;
+            }
         }
-        if (dismissPending) elapsed.Text = CapsulePresentation.CompletionLabel(completionState);
+        UpdateElapsedText();
+    }
+
+    private void UpdateElapsedText()
+    {
+        if (dismissPending)
+        {
+            lastElapsedSeconds = -1;
+            string label = CapsulePresentation.CompletionLabel(completionState);
+            if (elapsed.Text != label) elapsed.Text = label;
+        }
         else if (startedAt > 0)
         {
-            var duration = TimeSpan.FromMilliseconds(Math.Max(0, Environment.TickCount64 - startedAt));
-            elapsed.Text = duration.TotalHours >= 1 ? duration.ToString(@"h\:mm\:ss") : duration.ToString(@"m\:ss");
+            long seconds = Math.Max(0, (Environment.TickCount64 - startedAt) / 1000);
+            if (seconds != lastElapsedSeconds)
+            {
+                lastElapsedSeconds = seconds;
+                var duration = TimeSpan.FromSeconds(seconds);
+                elapsed.Text = duration.TotalHours >= 1 ? duration.ToString(@"h\:mm\:ss") : duration.ToString(@"m\:ss");
+            }
         }
-        else elapsed.Text = "";
+        else
+        {
+            lastElapsedSeconds = -1;
+            if (elapsed.Text.Length > 0) elapsed.Text = "";
+        }
     }
 
     public void Update(string status, string? text = null, bool dismiss = false, string? deliveryState = null)
@@ -165,18 +201,24 @@ public sealed class VoiceOverlay : Window
         dismissPending = dismiss;
         completionState = dismiss ? deliveryState : null;
         currentStatus = status ?? "";
-        title.Text = UiPresentation.LatestText(currentStatus, 80);
+        string statusText = UiPresentation.LatestText(currentStatus, 80);
+        if (title.Text != statusText) title.Text = statusText;
         // A status-only notification preserves the recognized text.
         if (text != null) previewSource = UiPresentation.LatestText(text, 80);
         UpdatePreview();
         UpdateIndicators();
         hide.Stop();
         if (dismiss) SetMeter(0, false);
+        else UpdateElapsedText();
         if (targetMonitor == IntPtr.Zero) targetMonitor = MonitorFromWindow(GetForegroundWindow(), 2);
-        Position();
-        if (!AppWindow.IsVisible) AppWindow.Show(false);
-        Position();
-        topmost.Start();
+        bool wasVisible = AppWindow.IsVisible;
+        Position(force: !wasVisible);
+        if (!wasVisible)
+        {
+            AppWindow.Show(false);
+            Position(force: true);
+        }
+        topmost.Start(immediate: !wasVisible);
         if (dismiss)
         {
             hide.Interval = CapsulePresentation.CompletionDuration(deliveryState);
@@ -220,29 +262,44 @@ public sealed class VoiceOverlay : Window
         if (closed) return;
         previewLine.Text = previewSource.Length > 0 ? previewSource
             : CapsulePresentation.EmptyPreview(currentStatus, dismissPending, completionState);
-        preview.Opacity = previewSource.Length == 0 && !accessibility.HighContrast
-            ? root.ActualTheme == ElementTheme.Dark ? .72 : .8 : 1;
+        double targetOpacity = previewSource.Length == 0 && !accessibility.HighContrast ? .78 : 1;
+        if (preview.Opacity != targetOpacity) preview.Opacity = targetOpacity;
         UpdateAccessibleName();
     }
 
-    private void UpdateAccessibleName() => AutomationProperties.SetName(root,
-        string.Join("，", new[] { "语音识别", currentStatus, previewSource, persistentWarning }.Where(s => s.Length > 0)));
+    private void UpdateAccessibleName()
+    {
+        var key = (currentStatus, previewSource, persistentWarning);
+        if (key == lastAccessibleKey) return;
+        lastAccessibleKey = key;
+        var builder = new System.Text.StringBuilder("语音识别");
+        if (currentStatus.Length > 0) builder.Append('，').Append(currentStatus);
+        if (previewSource.Length > 0) builder.Append('，').Append(previewSource);
+        if (persistentWarning.Length > 0) builder.Append('，').Append(persistentWarning);
+        AutomationProperties.SetName(root, builder.ToString());
+    }
 
     private void UpdateIndicators()
     {
         UpdateIndicatorWidth();
-        warning.Visibility = persistentWarning.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-        completion.Visibility = dismissPending && persistentWarning.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        completion.Text = completionState switch
+        var warningVisibility = persistentWarning.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (warning.Visibility != warningVisibility) warning.Visibility = warningVisibility;
+        var completionVisibility = dismissPending && persistentWarning.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (completion.Visibility != completionVisibility) completion.Visibility = completionVisibility;
+        string glyph = completionState switch
         {
             "Sent" or "PasteSent" or "Copied" or "Dictated" => "\uE73E",
             "Cancelled" => "\uE711",
             "StartFailed" or "CopyFailed" or "Blocked" or "Partial" or "Unknown" => "\uE7BA",
             _ => "\uE946"
         };
+        if (completion.Text != glyph) completion.Text = glyph;
         AutomationProperties.SetName(completion, currentStatus);
+        bool showBars = persistentWarning.Length == 0 && !dismissPending;
+        lastMeterVisible = showBars;
+        var barVisibility = showBars ? Visibility.Visible : Visibility.Collapsed;
         foreach (var bar in levels)
-            bar.Visibility = persistentWarning.Length == 0 && !dismissPending ? Visibility.Visible : Visibility.Collapsed;
+            if (bar.Visibility != barVisibility) bar.Visibility = barVisibility;
     }
 
     private void FadeAndHide()
@@ -294,7 +351,7 @@ public sealed class VoiceOverlay : Window
         {
             if (closed) return;
             ApplyAccessibility();
-            Position();
+            Position(force: true);
             UpdatePreview();
         });
     }
@@ -305,31 +362,35 @@ public sealed class VoiceOverlay : Window
         double textScale = Math.Clamp(uiSettings.TextScaleFactor, 1, 2.25);
         UpdateIndicatorWidth();
         accessibleWidthDip = WidthDip * Math.Min(textScale, 1.5);
-        accessibleHeightDip = HeightDip + Math.Ceiling(22 * textScale) - 22;
+        accessibleHeightDip = HeightDip + Math.Ceiling(18 * textScale) - 18;
         bool highContrast = accessibility.HighContrast;
-        bool dark = root.ActualTheme == ElementTheme.Dark;
         var foreground = highContrast ? new SolidColorBrush(uiSettings.GetColorValue(UIColorType.Foreground))
-            : dark ? Brush(241, 245, 249) : Brush(24, 39, 57);
-        capsule.UpdateAppearance(dark, highContrast, foreground.Color);
+            : DefaultForegroundBrush;
+        capsule.UpdateAppearance(true, highContrast, foreground.Color);
         title.Foreground = preview.Foreground = foreground;
         previewLine.InvalidateTextMetrics();
-        elapsed.Foreground = highContrast ? foreground : dark ? Brush(177, 193, 210) : Brush(67, 86, 108);
-        warning.Foreground = highContrast ? foreground : dark ? Brush(255, 202, 119) : Brush(137, 74, 0);
-        completion.Foreground = foreground;
-        foreach (var bar in levels) bar.Background = highContrast ? foreground : dark ? Brush(104, 219, 186) : Brush(0, 119, 95);
-        preview.Opacity = highContrast || previewSource.Length > 0 ? 1 : dark ? .72 : .8;
+        elapsed.Foreground = highContrast ? foreground : DefaultMutedBrush;
+        warning.Foreground = highContrast ? foreground : DefaultWarningBrush;
+        completion.Foreground = highContrast ? foreground : DefaultAccentBrush;
+        var barBrush = highContrast ? foreground : DefaultAccentBrush;
+        foreach (var bar in levels) bar.Background = barBrush;
+        preview.Opacity = highContrast || previewSource.Length > 0 ? 1 : .78;
     }
 
     private void UpdateIndicatorWidth()
     {
-        // Reserve the full five-character paste status without clipping it or
-        // moving the transcript off centre; recording keeps its compact sides.
-        double width = dismissPending && completionState == "PasteSent" ? 64 : 46;
-        row.ColumnDefinitions[0].Width = row.ColumnDefinitions[2].Width =
-            new GridLength(width * Math.Clamp(uiSettings.TextScaleFactor, 1, 2.25));
+        // Reserve space for four/five-character terminal badges without clipping
+        // them or moving the transcript off centre; recording keeps compact sides.
+        double baseWidth = !dismissPending ? 35
+            : completionState == "PasteSent" ? 55
+            : completionState is "Partial" or "CopyFailed" or "Failed" ? 45 : 35;
+        double scaled = baseWidth * Math.Clamp(uiSettings.TextScaleFactor, 1, 2.25);
+        if (Math.Abs(scaled - lastSideWidthDip) <= .05) return;
+        lastSideWidthDip = scaled;
+        row.ColumnDefinitions[0].Width = row.ColumnDefinitions[2].Width = new GridLength(scaled);
     }
 
-    private void Position()
+    private void Position(bool force = false)
     {
         if (closed || positioning || targetMonitor == IntPtr.Zero) return;
         var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
@@ -338,6 +399,12 @@ public sealed class VoiceOverlay : Window
             targetMonitor = MonitorFromWindow(GetForegroundWindow(), 2);
             if (!GetMonitorInfo(targetMonitor, ref info)) return;
         }
+        if (!force && targetMonitor == positionedMonitor &&
+            accessibleWidthDip == positionedWidthDip && accessibleHeightDip == positionedHeightDip &&
+            info.Work.Left == positionedWork.Left && info.Work.Top == positionedWork.Top &&
+            info.Work.Right == positionedWork.Right && info.Work.Bottom == positionedWork.Bottom)
+            return;
+
         positioning = true;
         try
         {
@@ -362,6 +429,10 @@ public sealed class VoiceOverlay : Window
             int left = info.Work.Left + (workWidth - width) / 2;
             int top = Math.Max(info.Work.Top, info.Work.Bottom - height - (int)Math.Round((BottomMarginDip - ShadowPaddingDip) * scale));
             SetWindowPos(hwnd, new IntPtr(-1), left, top, 0, 0, 0x0011);
+            positionedMonitor = targetMonitor;
+            positionedWork = info.Work;
+            positionedWidthDip = accessibleWidthDip;
+            positionedHeightDip = accessibleHeightDip;
         }
         finally { positioning = false; }
     }
@@ -381,7 +452,7 @@ public sealed class VoiceOverlay : Window
                 repositionQueued = false;
                 if (closed) return;
                 ApplyAccessibility();
-                Position();
+                Position(force: true);
                 UpdatePreview();
             })) repositionQueued = false;
         }

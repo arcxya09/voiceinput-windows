@@ -6,17 +6,22 @@ public partial class MainWindow
 {
     private bool exportingLogs;
     private CancellationTokenSource? exportCancellation;
+    private (string? Error, bool Available, long Dropped, bool ExportEnabled)? displayedLogState;
     private void RefreshLogStatus()
     {
         if(IsShuttingDown||LogStatusText==null)return;
         var log=controller.Log;
-        string status = log.LastError is {} error
-            ? $"日志写入遇到问题：{error}。可尝试导出已保存的日志。"
-            : log.IsAvailable ? "运行日志已开启。出现问题后可导出最近的日志。" : "正在准备运行日志…";
-        if(log.DroppedCount>0)status+=$" 有 {log.DroppedCount} 条日志未能写入。";
-        if(LogStatusText.Text!=status)LogStatusText.Text=status;
         // A stuck microphone driver must not block diagnostic export.
-        ExportLogButton.IsEnabled=!exportingLogs&&!pickerOpen&&!Dialogs.IsOpen&&!shuttingDown;
+        bool exportEnabled=!exportingLogs&&!pickerOpen&&!Dialogs.IsOpen&&!shuttingDown;
+        var state=(Error:log.LastError,Available:log.IsAvailable,Dropped:log.DroppedCount,ExportEnabled:exportEnabled);
+        if(displayedLogState==state)return;
+        displayedLogState=state;
+        string status = state.Error is {} error
+            ? $"日志写入遇到问题：{error}。可尝试导出已保存的日志。"
+            : state.Available ? "运行日志已开启。出现问题后可导出最近的日志。" : "正在准备运行日志…";
+        if(state.Dropped>0)status+=$" 有 {state.Dropped} 条日志未能写入。";
+        if(LogStatusText.Text!=status)LogStatusText.Text=status;
+        if(ExportLogButton.IsEnabled!=exportEnabled)ExportLogButton.IsEnabled=exportEnabled;
     }
 
     private async void ExportLog_Click(object sender,RoutedEventArgs args)

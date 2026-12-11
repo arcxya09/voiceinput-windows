@@ -31,30 +31,89 @@ public sealed class PcmDecoder
     }
     public float[] Decode(ReadOnlySpan<byte> bytes,out float rms)
     {
-        if(bytes.Length%Format.BlockAlign!=0)throw new ArgumentException("音频块没有按样本对齐。");
-        var mono=new float[bytes.Length/Format.BlockAlign];double energy=0;
-        int stride=Format.BitsPerSample/8;
-        for(int i=0;i<mono.Length;i++)
+        int blockAlign=Format.BlockAlign;
+        if(bytes.Length%blockAlign!=0)throw new ArgumentException("音频块没有按样本对齐。");
+        int frames=bytes.Length/blockAlign;
+        var mono=new float[frames];
+        if(frames==0){rms=0;return mono;}
+        double energy=0;
+        int channels=Format.Channels;
+        // Fast paths for common WASAPI shared-mode formats (IEEE Float32 and PCM16).
+        if(Format.Encoding==PcmEncoding.Float&&Format.BitsPerSample==32)
         {
-            double sum=0;
-            for(int ch=0;ch<Format.Channels;ch++)
+            if(channels==1)
             {
-                var data=bytes.Slice(i*Format.BlockAlign+ch*stride,stride);
-                double sample=Format.Encoding==PcmEncoding.Float
-                    ? Format.BitsPerSample==32 ? BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(data)) : BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(data))
-                    : Format.BitsPerSample switch
-                    {
-                        8=>(data[0]-128)/128.0,
-                        16=>BinaryPrimitives.ReadInt16LittleEndian(data)/32768.0,
-                        24=>(((data[0]|data[1]<<8|data[2]<<16)<<8)>>8)/8388608.0,
-                        32=>BinaryPrimitives.ReadInt32LittleEndian(data)/2147483648.0,
-                        _=>throw new NotSupportedException()
-                    };
-                sum+=double.IsFinite(sample)?Math.Clamp(sample,-1,1):0;
+                for(int i=0;i<frames;i++)
+                {
+                    double s=BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(i*4,4)));
+                    float v=(float)(double.IsFinite(s)?Math.Clamp(s,-1,1):0);
+                    mono[i]=v;energy+=v*v;
+                }
             }
-            mono[i]=(float)(sum/Format.Channels);energy+=mono[i]*mono[i];
+            else if(channels==2)
+            {
+                for(int i=0;i<frames;i++)
+                {
+                    int o=i*8;
+                    double l=BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(o,4)));
+                    double r=BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(o+4,4)));
+                    double sum=(double.IsFinite(l)?Math.Clamp(l,-1,1):0)+(double.IsFinite(r)?Math.Clamp(r,-1,1):0);
+                    float v=(float)(sum*0.5);
+                    mono[i]=v;energy+=v*v;
+                }
+            }
+            else
+            {
+                double inv=1.0/channels;
+                for(int i=0;i<frames;i++)
+                {
+                    int row=i*blockAlign;double sum=0;
+                    for(int ch=0;ch<channels;ch++)
+                    {
+                        double s=BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(bytes.Slice(row+ch*4,4)));
+                        sum+=double.IsFinite(s)?Math.Clamp(s,-1,1):0;
+                    }
+                    float v=(float)(sum*inv);
+                    mono[i]=v;energy+=v*v;
+                }
+            }
         }
-        rms=mono.Length==0?0:(float)Math.Sqrt(energy/mono.Length);
+        else if(Format.Encoding==PcmEncoding.Integer&&Format.BitsPerSample==16)
+        {
+            double inv=1.0/(32768.0*channels);
+            for(int i=0;i<frames;i++)
+            {
+                int row=i*blockAlign;int sum=0;
+                for(int ch=0;ch<channels;ch++)sum+=BinaryPrimitives.ReadInt16LittleEndian(bytes.Slice(row+ch*2,2));
+                float v=(float)(sum*inv);
+                mono[i]=v;energy+=v*v;
+            }
+        }
+        else
+        {
+            int stride=Format.BitsPerSample/8;
+            for(int i=0;i<frames;i++)
+            {
+                double sum=0;
+                for(int ch=0;ch<channels;ch++)
+                {
+                    var data=bytes.Slice(i*blockAlign+ch*stride,stride);
+                    double sample=Format.Encoding==PcmEncoding.Float
+                        ? Format.BitsPerSample==32 ? BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(data)) : BitConverter.Int64BitsToDouble(BinaryPrimitives.ReadInt64LittleEndian(data))
+                        : Format.BitsPerSample switch
+                        {
+                            8=>(data[0]-128)/128.0,
+                            16=>BinaryPrimitives.ReadInt16LittleEndian(data)/32768.0,
+                            24=>(((data[0]|data[1]<<8|data[2]<<16)<<8)>>8)/8388608.0,
+                            32=>BinaryPrimitives.ReadInt32LittleEndian(data)/2147483648.0,
+                            _=>throw new NotSupportedException()
+                        };
+                    sum+=double.IsFinite(sample)?Math.Clamp(sample,-1,1):0;
+                }
+                mono[i]=(float)(sum/channels);energy+=mono[i]*mono[i];
+            }
+        }
+        rms=(float)Math.Sqrt(energy/frames);
         return mono;
     }
 }

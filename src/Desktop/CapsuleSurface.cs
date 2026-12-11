@@ -1,103 +1,71 @@
 using System.ComponentModel;
-using System.Numerics;
 using System.Runtime.InteropServices;
 using Microsoft.UI;
 using Microsoft.UI.Composition;
-using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Hosting;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI;
 using Windows.UI.ViewManagement;
-using WinRT;
 
 namespace RealtimeTranscription.Desktop;
 
-/// <summary>Native desktop Acrylic in a smooth capsule, on a transparent, non-activating HWND.</summary>
+/// <summary>Compact translucent black capsule on an alpha-composed, non-activating HWND.</summary>
 internal sealed class CapsuleSurface : IDisposable
 {
+    internal const byte TranslucentBlackAlpha = 204;
+    private static readonly SolidColorBrush TranslucentBlackFill = new(Color.FromArgb(TranslucentBlackAlpha, 14, 16, 20));
+    private static readonly SolidColorBrush TranslucentBorder = new(Color.FromArgb(44, 255, 255, 255));
     private readonly Window window;
-    private readonly Grid host;
     private readonly Border capsule;
-    private readonly Grid shadowHost = new() { IsHitTestVisible = false };
-    private readonly SystemBackdropElement material = new() { Name = "OverlayMaterial", IsHitTestVisible = false };
-    private readonly CapsuleAcrylicBackdrop acrylic;
     private readonly CapsuleTransparentBackdrop transparent = new();
     private readonly CapsuleWindowChrome chrome;
     private readonly UISettings settings = new();
-    private SpriteVisual? shadowVisual;
-    private DropShadow? shadow;
-    private ShapeVisual? maskVisual;
-    private CompositionRoundedRectangleGeometry? maskGeometry;
-    private CompositionSpriteShape? maskShape;
-    private CompositionColorBrush? maskFill;
-    private CompositionVisualSurface? maskSurface;
-    private CompositionSurfaceBrush? maskBrush;
-    private bool disposed, dark, highContrast;
+    private bool disposed, highContrast;
     private Color foreground;
-    private bool effectsAllowed;
-    private bool geometryQueued;
 
-    internal bool AcrylicSupported => acrylic.AcrylicSupported;
-    internal bool BorderModeConfigured => acrylic.BorderModeConfigured;
-    internal bool HasAntialiasedAcrylic => acrylic.IsConnected && acrylic.BorderModeConfigured;
-    internal bool IsUsingAcrylic => material.Visibility == Visibility.Visible && acrylic.MaterialState == SystemBackdropState.Active;
-    internal string MaterialDiagnostics => $"Supported={AcrylicSupported}; SoftEdges={BorderModeConfigured}; Connected={acrylic.IsConnected}; State={acrylic.MaterialState?.ToString() ?? "Solid"}; EffectsAllowed={effectsAllowed}; Fallback={acrylic.FallbackReason}";
+    internal bool HasAntialiasedAcrylic => false;
+    internal bool IsUsingAcrylic => false;
+    internal string MaterialDiagnostics => highContrast
+        ? "Mode=HighContrastSolid; Alpha=255; Antialiased=XamlBorder"
+        : $"Mode=TranslucentBlack; Alpha={TranslucentBlackAlpha}; Antialiased=XamlBorder";
 
     public CapsuleSurface(Window window, Grid transparentHost, Border capsule)
     {
         this.window = window;
-        host = transparentHost;
         this.capsule = capsule;
-        host.DispatcherQueue.EnsureSystemDispatcherQueue();
-        acrylic = new CapsuleAcrylicBackdrop(OnMaterialAvailabilityChanged);
-        material.SystemBackdrop = acrylic;
-        shadowHost.Margin = material.Margin = capsule.Margin;
-        host.Background = new SolidColorBrush(Colors.Transparent);
-        host.Children.Insert(0, shadowHost);
-        host.Children.Insert(1, material);
+        transparentHost.DispatcherQueue.EnsureSystemDispatcherQueue();
+        transparentHost.Background = new SolidColorBrush(Colors.Transparent);
         window.SystemBackdrop = transparent;
         chrome = new CapsuleWindowChrome(WinRT.Interop.WindowNative.GetWindowHandle(window));
         capsule.SizeChanged += CapsuleSizeChanged;
         capsule.Loaded += CapsuleLoaded;
-        settings.AdvancedEffectsEnabledChanged += EffectsChanged;
-        UpdateAppearance(capsule.ActualTheme == ElementTheme.Dark, false, Colors.Black);
+        UpdateAppearance(true, false, Colors.White);
     }
 
     public void UpdateAppearance(bool dark, bool highContrast, Color foreground)
     {
         if (disposed) return;
-        this.dark = dark;
+        _ = dark;
         this.highContrast = highContrast;
         this.foreground = foreground;
-        effectsAllowed = !highContrast && settings.AdvancedEffectsEnabled;
-        acrylic.UpdateAppearance(dark, highContrast);
         ApplyColors();
         UpdateGeometry();
     }
 
-    private void EffectsChanged(UISettings sender, object args)
-        => host.DispatcherQueue.TryEnqueue(() =>
-        {
-            if (!disposed) UpdateAppearance(dark, highContrast, foreground);
-        });
-
-    private void OnMaterialAvailabilityChanged() { if (!disposed) ApplyColors(); }
-
     private void ApplyColors()
     {
-        Color fallback = highContrast ? settings.GetColorValue(UIColorType.Background)
-            : dark ? Color.FromArgb(255, 31, 34, 40) : Color.FromArgb(255, 247, 248, 250);
-        bool useMaterial = effectsAllowed && acrylic.IsConnected;
-        // Keep the element loaded while establishing its composition target.
-        material.Visibility = effectsAllowed ? Visibility.Visible : Visibility.Collapsed;
-        capsule.Background = new SolidColorBrush(useMaterial ? Colors.Transparent : fallback);
-        capsule.BorderThickness = new Thickness(highContrast ? 1.5 : 1);
-        capsule.BorderBrush = new SolidColorBrush(highContrast ? foreground
-            : dark ? Color.FromArgb(55, 255, 255, 255) : Color.FromArgb(42, 34, 44, 57));
-        shadowHost.Visibility = highContrast ? Visibility.Collapsed : Visibility.Visible;
-        if (shadow != null) shadow.Opacity = dark ? .23f : .15f;
+        if (highContrast)
+        {
+            capsule.Background = new SolidColorBrush(settings.GetColorValue(UIColorType.Background));
+            capsule.BorderThickness = new Thickness(1.5);
+            capsule.BorderBrush = new SolidColorBrush(foreground);
+            return;
+        }
+        if (!ReferenceEquals(capsule.Background, TranslucentBlackFill)) capsule.Background = TranslucentBlackFill;
+        capsule.BorderThickness = new Thickness(1);
+        if (!ReferenceEquals(capsule.BorderBrush, TranslucentBorder)) capsule.BorderBrush = TranslucentBorder;
     }
 
     private void CapsuleLoaded(object sender, RoutedEventArgs args) => UpdateGeometry();
@@ -106,194 +74,20 @@ internal sealed class CapsuleSurface : IDisposable
     private void UpdateGeometry()
     {
         if (disposed || !capsule.IsLoaded || capsule.ActualWidth <= 0 || capsule.ActualHeight <= 0) return;
-        var size = new Vector2((float)capsule.ActualWidth, (float)capsule.ActualHeight);
         double radius = Math.Min(capsule.ActualWidth, capsule.ActualHeight) / 2;
-        capsule.CornerRadius = material.CornerRadius = new CornerRadius(radius);
-        material.Margin = shadowHost.Margin = capsule.Margin;
-        if (shadowVisual == null)
-        {
-            var compositor = ElementCompositionPreview.GetElementVisual(host).Compositor;
-            maskGeometry = compositor.CreateRoundedRectangleGeometry();
-            maskFill = compositor.CreateColorBrush(Colors.White);
-            maskShape = compositor.CreateSpriteShape(maskGeometry);
-            maskShape.FillBrush = maskFill;
-            maskVisual = compositor.CreateShapeVisual();
-            maskVisual.Shapes.Add(maskShape);
-            maskSurface = compositor.CreateVisualSurface();
-            maskSurface.SourceVisual = maskVisual;
-            maskBrush = compositor.CreateSurfaceBrush(maskSurface);
-            shadow = compositor.CreateDropShadow();
-            shadow.BlurRadius = 12;
-            shadow.Offset = new Vector3(0, 3, 0);
-            shadow.Color = Colors.Black;
-            shadow.Opacity = dark ? .23f : .15f;
-            shadow.Mask = maskBrush;
-            shadowVisual = compositor.CreateSpriteVisual();
-            shadowVisual.Shadow = shadow;
-            shadowVisual.BorderMode = CompositionBorderMode.Soft;
-            ElementCompositionPreview.SetElementChildVisual(shadowHost, shadowVisual);
-        }
-        maskGeometry!.Size = size;
-        maskGeometry.CornerRadius = new Vector2((float)radius);
-        maskVisual!.Size = size;
-        maskSurface!.SourceSize = size;
-        shadowVisual.Size = size;
-
-        // The external backdrop has its own antialiasing switch. Set the local
-        // placement visual as well, after SystemBackdropElement has arranged it.
-        if (!geometryQueued)
-        {
-            geometryQueued = true;
-            host.DispatcherQueue.TryEnqueue(() =>
-            {
-                geometryQueued = false;
-                if (!disposed && ElementCompositionPreview.GetElementChildVisual(material) is { } placement)
-                    placement.BorderMode = CompositionBorderMode.Soft;
-            });
-        }
+        if (Math.Abs(capsule.CornerRadius.TopLeft - radius) > .05)
+            capsule.CornerRadius = new CornerRadius(radius);
     }
 
     public void Dispose()
     {
         if (disposed) return;
         disposed = true;
-        settings.AdvancedEffectsEnabledChanged -= EffectsChanged;
         capsule.Loaded -= CapsuleLoaded;
         capsule.SizeChanged -= CapsuleSizeChanged;
-        material.SystemBackdrop = null;
-        acrylic.Dispose();
         window.SystemBackdrop = null;
         transparent.Dispose();
-        ElementCompositionPreview.SetElementChildVisual(shadowHost, null);
-        shadowVisual?.Dispose();
-        shadow?.Dispose();
-        maskBrush?.Dispose();
-        maskSurface?.Dispose();
-        maskVisual?.Dispose();
-        maskShape?.Dispose();
-        maskFill?.Dispose();
-        maskGeometry?.Dispose();
         chrome.Dispose();
-    }
-}
-
-/// <summary>Keeps desktop Acrylic active without activating the user's input window.</summary>
-internal sealed partial class CapsuleAcrylicBackdrop(Action availabilityChanged) : SystemBackdrop, IDisposable
-{
-    private DesktopAcrylicController? controller;
-    private SystemBackdropConfiguration? configuration;
-    private ICompositionSupportsSystemBackdrop? target;
-    private bool dark, highContrast, disposed;
-    internal bool IsConnected => controller != null;
-    internal bool AcrylicSupported { get; private set; }
-    internal bool BorderModeConfigured { get; private set; }
-    internal SystemBackdropState? MaterialState => controller?.State;
-    internal string FallbackReason { get; private set; } = "NotConnected";
-
-    public void UpdateAppearance(bool dark, bool highContrast)
-    {
-        this.dark = dark;
-        this.highContrast = highContrast;
-        if (configuration == null) return;
-        configuration.IsInputActive = true;
-        configuration.IsHighContrast = highContrast;
-        configuration.Theme = dark ? SystemBackdropTheme.Dark : SystemBackdropTheme.Light;
-    }
-
-    protected override void OnTargetConnected(ICompositionSupportsSystemBackdrop connectedTarget, XamlRoot xamlRoot)
-    {
-        base.OnTargetConnected(connectedTarget, xamlRoot);
-        if (disposed) return;
-        AcrylicSupported = DesktopAcrylicController.IsSupported();
-        if (!AcrylicSupported) { FallbackReason = "Unsupported"; return; }
-        // WinUI issue #11086: the external link defaults to hard edges. Its
-        // documented ExternalBackdropBorderMode API is still absent from the
-        // stable C# projection. Query the interface before calling that single
-        // property; an unsupported runtime gets a smooth solid XAML capsule.
-        BorderModeConfigured = ExternalBackdropAntialiasing.TryEnable(connectedTarget);
-        if (!BorderModeConfigured) { FallbackReason = "SoftBorderUnavailable"; return; }
-        target = connectedTarget;
-        configuration = new SystemBackdropConfiguration();
-        UpdateAppearance(dark, highContrast);
-        try
-        {
-            controller = new DesktopAcrylicController { Kind = DesktopAcrylicKind.Thin };
-            controller.SetSystemBackdropConfiguration(configuration);
-            if (!controller.AddSystemBackdropTarget(connectedTarget))
-            {
-                controller.Dispose();
-                controller = null;
-                FallbackReason = "TargetRejected";
-            }
-            else FallbackReason = "None";
-        }
-        catch (Exception ex) when (ex is COMException or NotSupportedException)
-        {
-            controller?.Dispose();
-            controller = null;
-            FallbackReason = $"ControllerError:{ex.HResult:X8}";
-        }
-        availabilityChanged();
-    }
-
-    protected override void OnTargetDisconnected(ICompositionSupportsSystemBackdrop disconnectedTarget)
-    {
-        ReleaseTarget();
-        base.OnTargetDisconnected(disconnectedTarget);
-        availabilityChanged();
-    }
-
-    private void ReleaseTarget()
-    {
-        if (controller != null)
-        {
-            if (target != null) controller.RemoveSystemBackdropTarget(target);
-            controller.Dispose();
-            controller = null;
-        }
-        target = null;
-        configuration = null;
-    }
-
-    public void Dispose()
-    {
-        if (disposed) return;
-        disposed = true;
-        ReleaseTarget();
-    }
-}
-
-internal static class ExternalBackdropAntialiasing
-{
-    // IContentExternalBackdropLink: IInspectable, DispatcherQueue getter,
-    // ExternalBackdropBorderMode getter/setter, PlacementVisual getter.
-    private static readonly Guid InterfaceId = new("1054BF83-B35B-5FDE-8DD7-AC3BB3E6CE27");
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int SetBorderMode(IntPtr instance, int mode);
-    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
-    private delegate int GetBorderMode(IntPtr instance, out int mode);
-
-    public static bool TryEnable(ICompositionSupportsSystemBackdrop target)
-    {
-        IntPtr unknown = IntPtr.Zero, link = IntPtr.Zero;
-        try
-        {
-            unknown = MarshalInspectable<ICompositionSupportsSystemBackdrop>.FromManaged(target);
-            var iid = InterfaceId;
-            if (Marshal.QueryInterface(unknown, in iid, out link) < 0 || link == IntPtr.Zero) return false;
-            var vtable = Marshal.ReadIntPtr(link);
-            var setter = Marshal.GetDelegateForFunctionPointer<SetBorderMode>(Marshal.ReadIntPtr(vtable, 8 * IntPtr.Size));
-            if (setter(link, (int)CompositionBorderMode.Soft) < 0) return false;
-            var getter = Marshal.GetDelegateForFunctionPointer<GetBorderMode>(Marshal.ReadIntPtr(vtable, 7 * IntPtr.Size));
-            return getter(link, out int actual) >= 0 && actual == (int)CompositionBorderMode.Soft;
-        }
-        catch (Exception ex) when (ex is COMException or InvalidCastException) { return false; }
-        finally
-        {
-            if (link != IntPtr.Zero) Marshal.Release(link);
-            if (unknown != IntPtr.Zero) Marshal.Release(unknown);
-            GC.KeepAlive(target);
-        }
     }
 }
 
