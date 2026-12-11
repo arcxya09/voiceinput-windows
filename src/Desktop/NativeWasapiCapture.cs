@@ -23,11 +23,15 @@ internal sealed class NativeWasapiCapture : IAsyncDisposable
     private int startCalled, aborted, cleaned;
     private long stopAt;
     public WaveFormat Format { get; }
-    private long reportedGapFrames,metadataAnomalies;
+    private long reportedGapFrames,startupGapFrames,midStreamGapFrames,metadataAnomalies;
+    private int hasQualityGap;
     public long MetadataAnomalies => Interlocked.Read(ref metadataAnomalies);
     private readonly record struct PacketTrace(long Packet,int Frames,AudioClientBufferFlags Flags,long Position,long Timestamp,
         AudioPacketDecision Decision,double ElapsedMs,double ReadIntervalMs,double LeaseMs,int BatchPackets,string Phase);
     public long ReportedGapFrames => Interlocked.Read(ref reportedGapFrames);
+    public long StartupGapFrames => Interlocked.Read(ref startupGapFrames);
+    public long MidStreamGapFrames => Interlocked.Read(ref midStreamGapFrames);
+    public bool HasQualityGap => Volatile.Read(ref hasQualityGap)!=0;
     public NativeWasapiCapture(MMDevice device, Action<IntPtr, int, bool> data, Action<Exception?> completed,
         RuntimeLog? log=null,string? turnId=null) : this(OpenClient(device,log,turnId),data,completed,log,turnId) { }
     private static INativeCaptureClient OpenClient(MMDevice device,RuntimeLog? log,string? turnId)
@@ -182,6 +186,9 @@ internal sealed class NativeWasapiCapture : IAsyncDisposable
                             (flags&AudioClientBufferFlags.TimestampError)!=0,
                             boundary==0?null:boundary,QpcNow(),maxTimestampAge);
                         Interlocked.Exchange(ref reportedGapFrames,timeline.ReportedGapFrames);
+                        Interlocked.Exchange(ref startupGapFrames,timeline.StartupGapFrames);
+                        Interlocked.Exchange(ref midStreamGapFrames,timeline.MidStreamGapFrames);
+                        Volatile.Write(ref hasQualityGap,timeline.HasQualityGap?1:0);
                         if(decision.FramesToKeep>0)data(pointer,decision.FramesToKeep,(flags&AudioClientBufferFlags.Silent)!=0);
                         reachedStop=decision.ReachedStop;
                     }
@@ -228,6 +235,7 @@ internal sealed class NativeWasapiCapture : IAsyncDisposable
                 AudioLog.Write(log,"CaptureSchedulingRevertFailed",turnId,null,("win32Error",Marshal.GetLastWin32Error()));
             AudioLog.Write(log,"NativeCaptureStopped",turnId,null,("running",running),("packets",packets),("frames",framesRead),
                 ("silentPackets",silentPackets),("metadataAnomalies",anomalies),("reportedGapFrames",ReportedGapFrames),
+                ("startupGapFrames",StartupGapFrames),("midStreamGapFrames",MidStreamGapFrames),("hasQualityGap",HasQualityGap),
                 ("compatibilityDrain",deviceStopped),("drainedFrames",drainedFrames),("aborted",Volatile.Read(ref aborted)!=0),
                 ("maxReadIntervalMs",maxReadIntervalMs),("readIntervalsOverBuffer",readGapCount),
                 ("maxPacketLeaseMs",maxLeaseMs),("packetBatches",batches),("maxBatchPackets",maxBatchPackets),

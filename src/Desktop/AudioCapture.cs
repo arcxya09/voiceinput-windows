@@ -38,7 +38,7 @@ public sealed class AudioCapture : IAudioCapture
     });
     public string Diagnostic { get; private set; }="";
     public string? FailureMessage { get; private set; }
-    public string? QualityWarning => capture.ReportedGapFrames > 0
+    public string? QualityWarning => capture.HasQualityGap
         ? "麦克风报告音频位置缺口，文字已复制，请核对后手动粘贴。" : null;
     public long MetadataAnomalies => capture.MetadataAnomalies;
     public long ReportedGapFrames => capture.ReportedGapFrames;
