@@ -36,9 +36,29 @@ public sealed class VoicePreviewState
     {
         if (!busy || IsCompleted || snapshot.Session is not { } session || session.Id != TurnId || TurnId == null
             || session.DeliveryState is not ("Pending" or "Copying" or "Sending")) return null;
-        string partial = string.Join(" ", snapshot.Segments.Where(s => s.AsrState == AsrState.Partial).Select(s => s.PartialText));
+        string partial = JoinPartials(snapshot.Segments);
         return new(UiPresentation.Phase(snapshot, busy, enabled, dictationOnly)+(session.DeliveryState=="Pending"&&session.DeliveryReason.Length>0?" · 完成后复制":""),
             partial.Length > 0 ? partial : TranscriptText.Render(snapshot), false);
+    }
+
+    private static string JoinPartials(IReadOnlyList<SegmentData> segments)
+    {
+        System.Text.StringBuilder? builder = null;
+        string? single = null;
+        for (int i = 0; i < segments.Count; i++)
+        {
+            var s = segments[i];
+            if (s.AsrState != AsrState.Partial) continue;
+            if (single == null && builder == null) single = s.PartialText;
+            else
+            {
+                builder ??= new System.Text.StringBuilder(single!).Append(' ');
+                if (single != null) single = null;
+                else builder.Append(' ');
+                builder.Append(s.PartialText);
+            }
+        }
+        return builder?.ToString() ?? single ?? "";
     }
 
     public VoicePreviewFrame? Complete(VoiceTurnCompletion result)

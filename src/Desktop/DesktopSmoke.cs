@@ -415,17 +415,17 @@ public static class DesktopSmoke
                 await LayoutAsync(overlay);
                 CheckCapsuleNativeFrame(hwnd, "overlay " + theme);
                 CheckCapsuleLayout(overlay);
-                checks.Add("Capsule material in " + theme + ": " + overlay.MaterialDiagnostics + "; desktop blur remains governed by system policy");
+                checks.Add("Capsule material in " + theme + ": " + overlay.MaterialDiagnostics);
                 await CheckCapsuleSurfaceOnDesktopAsync(overlay, longText, desktopImages, report);
             }
             var preview = Find<TextBlock>(overlay, "OverlayPreview");
             string suffix = preview.Text.TrimStart('…');
-            Require(preview.TextWrapping == TextWrapping.NoWrap && preview.ActualHeight <= 26, "The live preview grew beyond one line.");
+            Require(preview.TextWrapping == TextWrapping.NoWrap && preview.ActualHeight <= 24, "The live preview grew beyond one line.");
             Require(suffix.EndsWith(ending, StringComparison.Ordinal) && longText.EndsWith(suffix, StringComparison.Ordinal), "The compact preview is not showing the latest transcript suffix.");
             int boundary = longText.Length - suffix.Length;
             Require(StringInfo.ParseCombiningCharacters(longText).Contains(boundary), "The compact preview split a Unicode grapheme.");
-            checks.Add("Actual single-line capsule is 360 by 56 DIPs with a 12 DIP transparent shadow margin, centered above the taskbar without taking focus or pointer input");
-            checks.Add("Light and dark capsule desktop captures show content inside the pill and the controlled desktop background through all outer corners; hardware Acrylic blur remains subject to Windows policy");
+            checks.Add($"Actual single-line translucent black capsule is {VoiceOverlay.WidthDip:F0} by {VoiceOverlay.HeightDip:F0} DIPs with a {VoiceOverlay.ShadowPaddingDip:F0} DIP transparent margin, centered above the taskbar without taking focus or pointer input");
+            checks.Add("Desktop captures verify transparent outer corners, semicircular cutouts, and translucent dark interior blending the desktop background");
             if (popupNativeFramesPassed && trayDesktopSurfacePassed)
                 checks.Add("The tray retains its native DWM frame and opaque light/dark surfaces; the capsule uses an independent frame-free host with no hard-edged GDI region");
             checks.Add("Long live previews stay on one line and retain complete Unicode graphemes at the transcript tail");
@@ -977,21 +977,24 @@ public static class DesktopSmoke
         double scale = Math.Max(96, GetDpiForWindow(hwnd)) / 96.0;
         int width = rectangle.Right - rectangle.Left, height = rectangle.Bottom - rectangle.Top;
         double textScale = new UISettings().TextScaleFactor;
+        const double expectedWidth = VoiceOverlay.WidthDip, expectedHeight = VoiceOverlay.HeightDip;
+        const double pad = VoiceOverlay.ShadowPaddingDip;
+        const double expectedHostWidth = expectedWidth + 2 * pad, expectedHostHeight = expectedHeight + 2 * pad;
         if (textScale <= 1.01)
         {
-            Require(Math.Abs(root.ActualWidth - 360) <= 1 && Math.Abs(root.ActualHeight - 56) <= 1,
-                $"The visible capsule does not fit its 360 by 56 DIP footprint ({root.ActualWidth:F2} by {root.ActualHeight:F2}).");
-            Require(Math.Abs(width / scale - 384) <= 2 && Math.Abs(height / scale - 80) <= 2,
-                "The transparent host does not leave a 12 DIP shadow margin around the capsule.");
+            Require(Math.Abs(root.ActualWidth - expectedWidth) <= 1 && Math.Abs(root.ActualHeight - expectedHeight) <= 1,
+                $"The visible capsule does not fit its {expectedWidth:F0} by {expectedHeight:F0} DIP footprint ({root.ActualWidth:F2} by {root.ActualHeight:F2}).");
+            Require(Math.Abs(width / scale - expectedHostWidth) <= 2 && Math.Abs(height / scale - expectedHostHeight) <= 2,
+                $"The transparent host does not leave a {pad:F0} DIP margin around the capsule.");
         }
-        else Require(root.ActualWidth >= 359 && root.ActualHeight >= 55,
+        else Require(root.ActualWidth >= expectedWidth - 1 && root.ActualHeight >= expectedHeight - 1,
             "Windows text scaling made the capsule smaller than its readable default.");
         var surfaceBounds = root.TransformToVisual(host).TransformBounds(
             new Windows.Foundation.Rect(0, 0, root.ActualWidth, root.ActualHeight));
-        Require(Math.Abs(surfaceBounds.Left - 12) <= 1 && Math.Abs(surfaceBounds.Top - 12) <= 1 &&
-            Math.Abs(host.ActualWidth - surfaceBounds.Right - 12) <= 1 &&
-            Math.Abs(host.ActualHeight - surfaceBounds.Bottom - 12) <= 1,
-            "The capsule does not have symmetric transparent space for its shadow.");
+        Require(Math.Abs(surfaceBounds.Left - pad) <= 1 && Math.Abs(surfaceBounds.Top - pad) <= 1 &&
+            Math.Abs(host.ActualWidth - surfaceBounds.Right - pad) <= 1 &&
+            Math.Abs(host.ActualHeight - surfaceBounds.Bottom - pad) <= 1,
+            "The capsule does not have symmetric transparent margin inside its host.");
         Require(Math.Abs((rectangle.Left + rectangle.Right) - (info.Work.Left + info.Work.Right)) <= 2,
             "The overlay is not horizontally centered on its monitor work area.");
         double visibleBottom = rectangle.Top + surfaceBounds.Bottom * scale;
@@ -1085,6 +1088,7 @@ public static class DesktopSmoke
             competitor.AppWindow.MoveAndResize(new RectInt32(bounds.Left, bounds.Top,
                 bounds.Right - bounds.Left, bounds.Bottom - bounds.Top));
             competitor.Activate();
+            WindowForeground.BringToFront(other);
             await LayoutAsync(competitor);
             Require(GetForegroundWindow() == other, "The topmost regression could not activate its isolated competing window.");
 
@@ -1408,7 +1412,7 @@ public static class DesktopSmoke
             int left = (int)Math.Round(bounds.Left * scale), top = (int)Math.Round(bounds.Top * scale);
             int right = (int)Math.Round(bounds.Right * scale), bottom = (int)Math.Round(bounds.Bottom * scale);
             int curveInset = Math.Max(2, (int)Math.Round(3 * scale));
-            int bodyInset = Math.Max(4, (int)Math.Round(6 * scale));
+            int bodyInset = Math.Max(3, (int)Math.Round(5 * scale));
             var samples = new (int X, int Y)[]
             {
                 (1, 1), (width - 2, 1), (1, height - 2), (width - 2, height - 2),
@@ -1432,11 +1436,16 @@ public static class DesktopSmoke
                     "The capsule's transparent host shows an opaque rectangle in its outer corner " + i + ".");
             for (int i = 4; i < 8; i++)
                 Require(ChannelDistance(background[i], visible[i]) <= 24,
-                    "The capsule's semicircular cutout is filled or its corner shadow is excessively dark at sample " + i + ".");
+                    "The capsule's semicircular cutout is filled at sample " + i + ".");
             Require(Enumerable.Range(8, 4).All(i => ChannelDistance(background[i], visible[i]) >= 12),
-                "The actual desktop does not show a tinted capsule surface at every interior sample.");
-            Console.WriteLine("Capsule desktop comparison: transparent host corners, semicircular cutouts and tinted interior passed in " +
-                root.ActualTheme + ". Acrylic blur intensity is not asserted on the Windows runner.");
+                "The actual desktop does not show a dark capsule surface at every interior sample.");
+            if (!new AccessibilitySettings().HighContrast)
+            {
+                Require(ChannelDistance(0x0014100E, visible[10]) >= 10 && ChannelDistance(background[10], visible[10]) >= 40,
+                    "The capsule interior is not semi-transparent black over the controlled desktop background.");
+            }
+            Console.WriteLine("Capsule desktop comparison: transparent host corners, semicircular cutouts and translucent black interior passed in " +
+                root.ActualTheme + ".");
         }
         finally { backdrop.Close(); }
     }

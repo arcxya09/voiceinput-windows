@@ -25,7 +25,7 @@ public partial class MainWindow : Window
     private TrayMenuWindow? trayMenu;
     private System.Drawing.Icon? trayIcon;
     private DeviceWatcher? devices;
-    private TranscriptSnapshot? pending;
+    private TranscriptSnapshot? pending, deferredMainSnapshot;
     private bool? displayedManagementBusy;
     private CancellationTokenSource? search;
     private bool ready,updating,closed,shuttingDown,microphoneTesting,settingsFormLoaded;
@@ -49,7 +49,13 @@ public partial class MainWindow : Window
         AppWindow.Changed += (_, change) =>
         {
             if (!change.DidVisibilityChange || closed) return;
-            if (AppWindow.IsVisible) MarkWindowFocused();
+            if (AppWindow.IsVisible)
+            {
+                MarkWindowFocused();
+                RefreshLogStatus();
+                if (Interlocked.Exchange(ref deferredMainSnapshot, null) is { } deferred)
+                    ApplySnapshotToMainWindow(deferred);
+            }
             UpdateRenderInterval();
             RefreshVisibleVocabulary();
         };
@@ -100,6 +106,7 @@ public partial class MainWindow : Window
     {
         if (IsShuttingDown) return;
         UpdateRenderInterval();
+        bool windowVisible = AppWindow.IsVisible;
         bool busy = ManagementBusy;
         if(ptt?.Busy==true||(voicePreview.TurnId!=null&&!voicePreview.IsCompleted))MarkVoiceActivity();
         if (displayedManagementBusy != busy)
@@ -110,17 +117,53 @@ public partial class MainWindow : Window
             RefreshSelectionActions();
             SessionLearningBox.IsEnabled = !busy && SessionLearningBox.Tag is string;
         }
-        RefreshLogStatus();
+        if (windowVisible) RefreshLogStatus();
         var s=Interlocked.Exchange(ref pending,null);if(s!=null)lastSnapshot=s;RefreshLiveState();if(s==null)return;
+        if (StatusText.Text != s.Status) StatusText.Text = s.Status;
+        if (windowVisible)
+        {
+            deferredMainSnapshot = null;
+            ApplySnapshotToMainWindow(s);
+        }
+        else deferredMainSnapshot = s;
+        RefreshPreview(s);
+    }
+
+    private void ApplySnapshotToMainWindow(TranscriptSnapshot s)
+    {
         string body=TranscriptText.Render(s);if(!SameDisplayedText(OutputBox.Text,body)){bool follow=IsAtTranscriptEnd(OutputBox);OutputBox.Text=body;if(follow)ScrollTranscriptToEnd(OutputBox);}
-        string preview=string.Join(" ",s.Segments.Where(x=>x.AsrState==AsrState.Partial).Select(x=>x.PartialText));
-        if(!SameDisplayedText(PreviewBox.Text,preview)){bool follow=IsAtTranscriptEnd(PreviewBox);PreviewBox.Text=preview;if(follow)ScrollTranscriptToEnd(PreviewBox);}BodyCount.Text=$"本轮正文 · {JsonCodec.Count(body)} 字";StatusText.Text=s.Status;
-        LexiconLiveStatus.Text=s.Session is {} session?$"本轮热词 {session.Hotwords.Count}/{session.EligibleHotwordCount} · {HotwordStateText(session.HotwordState)} · 保护词 {session.ProtectedTermCount} · 纠正 {session.AppliedCorrectionCount} 处":"尚无本轮词库记录";
-        SaveLabel.Text=$"待润色 {s.Pending} · 未确认 {s.Segments.Count(x=>x.AsrState==AsrState.Unresolved)} · 未保存 {s.Unsaved} · {s.Session?.DeliveryReason}";
+        string preview=BuildPartialPreview(s.Segments);
+        if(!SameDisplayedText(PreviewBox.Text,preview)){bool follow=IsAtTranscriptEnd(PreviewBox);PreviewBox.Text=preview;if(follow)ScrollTranscriptToEnd(PreviewBox);}
+        string bodyCount=$"本轮正文 · {JsonCodec.Count(body)} 字";if(BodyCount.Text!=bodyCount)BodyCount.Text=bodyCount;
+        if(StatusText.Text!=s.Status)StatusText.Text=s.Status;
+        string lexiconStatus=s.Session is {} session?$"本轮热词 {session.Hotwords.Count}/{session.EligibleHotwordCount} · {HotwordStateText(session.HotwordState)} · 保护词 {session.ProtectedTermCount} · 纠正 {session.AppliedCorrectionCount} 处":"尚无本轮词库记录";
+        if(LexiconLiveStatus.Text!=lexiconStatus)LexiconLiveStatus.Text=lexiconStatus;
+        int unresolved=0;for(int i=0;i<s.Segments.Count;i++)if(s.Segments[i].AsrState==AsrState.Unresolved)unresolved++;
+        string saveText=$"待润色 {s.Pending} · 未确认 {unresolved} · 未保存 {s.Unsaved} · {s.Session?.DeliveryReason}";
+        if(SaveLabel.Text!=saveText)SaveLabel.Text=saveText;
         updatingLearning=true;
         SessionLearningBox.Tag=s.Session?.Id;SessionLearningBox.IsChecked=s.Session?.AllowLearning==true;SessionLearningBox.IsEnabled=s.Session!=null&&!ManagementBusy;
         updatingLearning=false;
-        RefreshPreview(s);
+    }
+
+    private static string BuildPartialPreview(IReadOnlyList<SegmentData> segments)
+    {
+        StringBuilder? builder = null;
+        string? single = null;
+        for (int i = 0; i < segments.Count; i++)
+        {
+            var seg = segments[i];
+            if (seg.AsrState != AsrState.Partial) continue;
+            if (single == null && builder == null) single = seg.PartialText;
+            else
+            {
+                builder ??= new StringBuilder(single!).Append(' ');
+                if (single != null) single = null;
+                else builder.Append(' ');
+                builder.Append(seg.PartialText);
+            }
+        }
+        return builder?.ToString() ?? single ?? "";
     }
     private void CreateTray()
     {

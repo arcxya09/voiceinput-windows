@@ -56,7 +56,7 @@ public partial class MainWindow
         }
         bool captureActive = recordingBusy && lastSnapshot?.State is CaptureState.Recording or CaptureState.Connecting;
         float meter = captureActive || microphoneTesting ? Volatile.Read(ref level) : 0;
-        if (MicLevel.Value != meter) MicLevel.Value = meter;
+        if (AppWindow.IsVisible && MicLevel.Value != meter) MicLevel.Value = meter;
         if (overlay.AppWindow.IsVisible && !voicePreview.IsCompleted) overlay.SetMeter(meter, captureActive);
     }
 

@@ -27,7 +27,7 @@ public partial class MainWindow
     private DateTimeOffset nextUpdateCheck = DateTimeOffset.MinValue;
     private DateTimeOffset? lastVoiceActivityUtc;
     private DateTimeOffset lastWindowFocusedUtc = DateTimeOffset.MinValue;
-    private static Version CurrentVersion => typeof(Program).Assembly.GetName().Version ?? new Version(3, 0, 3);
+    private static Version CurrentVersion => typeof(Program).Assembly.GetName().Version ?? new Version(3, 0, 4);
     internal static string DisplayVersion => AppController.DisplayVersion;
     internal static bool IsPrereleaseBuild => DisplayVersion.Contains('-');
     private static string UpdatesDirectory => Path.Combine(Program.DataDirectory, "updates");

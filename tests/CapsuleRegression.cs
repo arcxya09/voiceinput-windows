@@ -42,5 +42,63 @@ internal static class CapsuleRegression
             Check(CapsulePresentation.EmptyPreview("没有需要输入的文字", true, "Empty") == "本轮尚未识别到文字");
             return Task.CompletedTask;
         });
+        await test("热路径缓存与零拷贝分帧：片段索引、声学滑窗覆盖与PCM分帧保持严格一致", () =>
+        {
+            // 1. PcmFramer random chunk boundaries match little-endian PCM16 stream byte-for-byte.
+            var samples = Enumerable.Range(0, 5173).Select(i => (short)((i * 7919) % 65536 - 32768)).ToArray();
+            var framer = new PcmFramer();
+            var emitted = new List<byte>();
+            var rng = new Random(2026);
+            for (int pos = 0; pos < samples.Length;)
+            {
+                int step = Math.Min(samples.Length - pos, rng.Next(1, 2100));
+                foreach (var frame in framer.Add(samples.AsSpan(pos, step)))
+                {
+                    Check(frame.Length == 3200);
+                    emitted.AddRange(frame);
+                }
+                pos += step;
+            }
+            foreach (var tail in framer.Add([], finish: true))
+            {
+                Check(tail.Length > 0 && tail.Length <= 3200 && tail.Length % 2 == 0);
+                emitted.AddRange(tail);
+            }
+            Check(emitted.Count == samples.Length * 2);
+            for (int i = 0; i < samples.Length; i++)
+            {
+                short actual = (short)(emitted[i * 2] | (emitted[i * 2 + 1] << 8));
+                Check(actual == samples[i]);
+            }
+
+            // 2. AudioEnvironmentAnalyzer ring-buffer overwrite (> 400 frames) preserves exact clipping count.
+            var analyzer = new AudioEnvironmentAnalyzer();
+            byte[] clippedFrame = new byte[640];
+            for (int i = 0; i < clippedFrame.Length; i += 2)
+                System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(clippedFrame.AsSpan(i, 2), short.MaxValue);
+            byte[] quietFrame = new byte[640];
+            for (int f = 0; f < 50; f++) analyzer.Add(clippedFrame);
+            Check(analyzer.Snapshot.ClippedFraction > 0.99);
+            for (int f = 0; f < 400; f++) analyzer.Add(quietFrame);
+            var afterOverwrite = analyzer.Snapshot;
+            Check(afterOverwrite.Frames == 400 && afterOverwrite.ClippedFraction == 0);
+
+            // 3. TranscriptEngine O(1) FindSegment, Segments cache invalidation, and TranscriptText.Render ordering.
+            var engine = new TranscriptEngine(new SessionData { Id = "perf-session" }, wholeTurn: true);
+            engine.StartTask("t1", []);
+            engine.Receive(new("result-generated", "t1", 2, "world", false), false, false, [], false);
+            Check(engine.FindSegment("t1", 2)?.PartialText == "world" && engine.SegmentCount == 1);
+            var firstSnap = engine.Segments;
+            Check(ReferenceEquals(firstSnap, engine.Segments));
+            engine.Receive(new("result-generated", "t1", 1, "Hello", true), false, false, [], false);
+            engine.Receive(new("result-generated", "t1", 2, "world", true), false, false, [], false);
+            engine.SealTask("t1");
+            var ordered = engine.Segments;
+            Check(!ReferenceEquals(firstSnap, ordered) && ordered.Count == 2);
+            string renderedFast = TranscriptText.Render(ordered);
+            string renderedUnsorted = TranscriptText.Render(new[] { ordered[1], ordered[0] });
+            Check(renderedFast == "Hello world" && renderedUnsorted == "Hello world");
+            return Task.CompletedTask;
+        });
     }
 }

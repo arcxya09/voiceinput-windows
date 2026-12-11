@@ -16,6 +16,7 @@ internal sealed class TailPreviewPanel : Panel
     private string source = "";
     private long revision, fittedRevision = -1;
     private double fittedWidth = double.NaN, fittedScale = double.NaN;
+    private Size fittedDesired;
     private XamlRoot? fittedRoot;
 
     public TailPreviewPanel(TextBlock text)
@@ -59,26 +60,41 @@ internal sealed class TailPreviewPanel : Panel
             if (width > 0 && double.IsFinite(width) && natural.Width > width)
             {
                 var starts = StringInfo.ParseCombiningCharacters(source);
-                bool found = false;
-                for (int skip = 1; skip < starts.Length; skip++)
+                int low = 1, high = starts.Length - 1, best = -1;
+                string? lastProbed = null;
+                while (low <= high)
                 {
-                    if (MeasureText("…" + source[starts[skip]..]).Width <= width)
+                    int mid = low + ((high - low) >> 1);
+                    string candidate = "…" + source[starts[mid]..];
+                    lastProbed = candidate;
+                    if (MeasureText(candidate).Width <= width)
                     {
-                        found = true;
-                        break;
+                        best = mid;
+                        high = mid - 1;
                     }
+                    else low = mid + 1;
+                }
+                if (best >= 0)
+                {
+                    string chosen = "…" + source[starts[best]..];
+                    if (lastProbed != chosen) MeasureText(chosen);
                 }
                 // Preserve a complete real grapheme even if its ellipsis prefix
                 // cannot fit. Only an exceptionally narrow viewport clips it.
-                if (!found && starts.Length > 0) MeasureText(source[starts[^1]..]);
+                else if (starts.Length > 0) MeasureText(source[starts[^1]..]);
             }
             fittedRevision = revision;
             fittedWidth = width;
             fittedScale = scale;
             fittedRoot = xamlRoot;
+            fittedDesired = label.DesiredSize;
         }
-        else label.Measure(Unbounded);
-        Size desired = label.DesiredSize;
+        else
+        {
+            label.Measure(Unbounded);
+            fittedDesired = label.DesiredSize;
+        }
+        Size desired = fittedDesired;
         return new Size(double.IsFinite(width) ? Math.Min(width, desired.Width) : desired.Width,
             double.IsFinite(availableSize.Height) ? Math.Min(Math.Max(0, availableSize.Height), desired.Height) : desired.Height);
     }

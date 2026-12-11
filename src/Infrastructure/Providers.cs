@@ -262,16 +262,32 @@ public sealed class BailianClient : IAsyncDisposable
         {
             while (!lifetime.IsCancellationRequested)
             {
-                using var stream = new MemoryStream(); ValueWebSocketReceiveResult result;
-                do
+                var first = await socket.ReceiveAsync(buffer.AsMemory(), lifetime.Token).ConfigureAwait(false);
+                if (first.MessageType == WebSocketMessageType.Close) { if (!finished.Task.IsCompleted) throw new ProviderException("识别连接已关闭，已保留确认文字。"); return; }
+                if (first.MessageType != WebSocketMessageType.Text) throw new ProviderException("收到不支持的识别响应。");
+                if (first.Count > 1024 * 1024) throw new ProviderException("识别响应超过长度上限。");
+                AsrEvent e;
+                if (first.EndOfMessage)
                 {
-                    result = await socket.ReceiveAsync(buffer.AsMemory(), lifetime.Token).ConfigureAwait(false);
-                    if (result.MessageType == WebSocketMessageType.Close) { if (!finished.Task.IsCompleted) throw new ProviderException("识别连接已关闭，已保留确认文字。"); return; }
-                    if (result.MessageType != WebSocketMessageType.Text) throw new ProviderException("收到不支持的识别响应。");
-                    if (stream.Length + result.Count > 1024 * 1024) throw new ProviderException("识别响应超过长度上限。");
-                    stream.Write(buffer, 0, result.Count);
-                } while (!result.EndOfMessage);
-                var e = BailianProtocol.Parse(stream.ToArray());
+                    e = BailianProtocol.Parse(buffer.AsMemory(0, first.Count));
+                }
+                else
+                {
+                    using var stream = new MemoryStream(Math.Max(32768, first.Count * 2));
+                    stream.Write(buffer, 0, first.Count);
+                    ValueWebSocketReceiveResult result;
+                    do
+                    {
+                        result = await socket.ReceiveAsync(buffer.AsMemory(), lifetime.Token).ConfigureAwait(false);
+                        if (result.MessageType == WebSocketMessageType.Close) { if (!finished.Task.IsCompleted) throw new ProviderException("识别连接已关闭，已保留确认文字。"); return; }
+                        if (result.MessageType != WebSocketMessageType.Text) throw new ProviderException("收到不支持的识别响应。");
+                        if (stream.Length + result.Count > 1024 * 1024) throw new ProviderException("识别响应超过长度上限。");
+                        stream.Write(buffer, 0, result.Count);
+                    } while (!result.EndOfMessage);
+                    e = stream.TryGetBuffer(out var seg)
+                        ? BailianProtocol.Parse(seg.AsMemory())
+                        : BailianProtocol.Parse(stream.ToArray());
+                }
                 if (e.TaskId != TaskId) continue;
                 if (e.Event == "task-started") started.TrySetResult();
                 if (e.Event == "task-failed") throw new ProviderException(e.Error);

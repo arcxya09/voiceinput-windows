@@ -1,3 +1,5 @@
+using System.Runtime.InteropServices;
+
 namespace RealtimeTranscription.Core;
 
 /// <summary>Streaming windowed-sinc resampling. Positions and filter history survive callback boundaries.</summary>
@@ -5,7 +7,8 @@ public sealed class PcmResampler
 {
     private readonly int inputRate;
     private readonly int outputRate;
-    private readonly List<float> samples = [];
+    private float[] buffer = new float[2048];
+    private int bufferStart, bufferLength;
     private long baseIndex, inputCount, outputCount;
     private bool finished;
     private readonly int half;
@@ -21,33 +24,85 @@ public sealed class PcmResampler
     public short[] Add(ReadOnlySpan<float> mono, bool finish = false)
     {
         if (finished) throw new InvalidOperationException("Resampler already finished.");
-        foreach (var x in mono) samples.Add(float.IsFinite(x) ? Math.Clamp(x, -1, 1) : 0);
-        inputCount += mono.Length;
-        var result = new List<short>();
+        if (mono.Length > 0)
+        {
+            EnsureCapacity(mono.Length);
+            var dest = buffer.AsSpan(bufferStart + bufferLength, mono.Length);
+            for (int i = 0; i < mono.Length; i++)
+            {
+                float x = mono[i];
+                dest[i] = float.IsFinite(x) ? Math.Clamp(x, -1f, 1f) : 0f;
+            }
+            bufferLength += mono.Length;
+            inputCount += mono.Length;
+        }
         long target = inputCount * outputRate / inputRate;
+        int maxOut = (int)Math.Max(0, target - outputCount);
+        if (maxOut == 0)
+        {
+            TrimConsumed();
+            finished = finish;
+            return [];
+        }
+        var result = new short[maxOut];
+        int written = 0;
+        ReadOnlySpan<float> bufSpan = buffer;
+        long availableLimit = Math.Min(inputCount, baseIndex + bufferLength);
         while (outputCount < target)
         {
             long numerator = outputCount * inputRate;
             long center = numerator / outputRate;
             if (!finish && center + half >= inputCount) break;
             var kernel = Kernel((int)(numerator % outputRate));
+            var weights = kernel.Weights;
+            long firstK = center - half + 1;
+            int tapStart = (int)Math.Max(0, baseIndex - firstK);
+            int tapEnd = (int)Math.Min(weights.Length, availableLimit - firstK);
             double sum = 0;
-            for (int tap = 0; tap < kernel.Weights.Length; tap++)
+            if (tapStart < tapEnd)
             {
-                long k = center - half + 1 + tap;
-                long index = k - baseIndex;
-                if (index >= 0 && index < samples.Count && k < inputCount) sum += samples[(int)index] * kernel.Weights[tap];
+                int srcBase = bufferStart + (int)(firstK - baseIndex);
+                for (int tap = tapStart; tap < tapEnd; tap++)
+                    sum += bufSpan[srcBase + tap] * weights[tap];
             }
             double value = kernel.Norm == 0 ? 0 : sum / kernel.Norm;
-            result.Add((short)Math.Clamp((int)Math.Round(value * 32767), short.MinValue, short.MaxValue));
+            result[written++] = (short)Math.Clamp((int)Math.Round(value * 32767), short.MinValue, short.MaxValue);
             outputCount++;
         }
-        long retainFrom = Math.Max(0, outputCount * inputRate / outputRate - half);
-        int remove = (int)Math.Min(samples.Count, retainFrom - baseIndex);
-        if (remove > 0) { samples.RemoveRange(0, remove); baseIndex += remove; }
+        TrimConsumed();
         finished = finish;
-        return result.ToArray();
+        if (written == 0) return [];
+        if (written != result.Length) Array.Resize(ref result, written);
+        return result;
     }
+
+    private void EnsureCapacity(int incoming)
+    {
+        if (bufferStart + bufferLength + incoming <= buffer.Length) return;
+        if (bufferLength + incoming <= buffer.Length)
+        {
+            if (bufferLength > 0) Array.Copy(buffer, bufferStart, buffer, 0, bufferLength);
+            bufferStart = 0;
+            return;
+        }
+        int newCapacity = Math.Max(buffer.Length * 2, bufferLength + incoming);
+        var next = new float[newCapacity];
+        if (bufferLength > 0) Array.Copy(buffer, bufferStart, next, 0, bufferLength);
+        buffer = next;
+        bufferStart = 0;
+    }
+
+    private void TrimConsumed()
+    {
+        long retainFrom = Math.Max(0, outputCount * inputRate / outputRate - half);
+        int remove = (int)Math.Min(bufferLength, Math.Max(0, retainFrom - baseIndex));
+        if (remove <= 0) return;
+        bufferStart += remove;
+        bufferLength -= remove;
+        baseIndex += remove;
+        if (bufferLength == 0) bufferStart = 0;
+    }
+
     private (double[] Weights,double Norm) Kernel(int phase)
     {
         if (kernels.TryGetValue(phase, out var cached)) return cached;
@@ -72,13 +127,55 @@ public sealed class PcmResampler
 
 public sealed class PcmFramer
 {
-    private readonly List<byte> pending = [];
+    private const int FrameBytes = 3200;
+    private readonly byte[] pending = new byte[FrameBytes];
+    private int pendingCount;
+
     public List<byte[]> Add(ReadOnlySpan<short> samples, bool finish = false)
     {
-        foreach (short value in samples) { pending.Add((byte)value); pending.Add((byte)(value >> 8)); }
-        var frames = new List<byte[]>();
-        while (pending.Count >= 3200) { frames.Add(pending.GetRange(0, 3200).ToArray()); pending.RemoveRange(0, 3200); }
-        if (finish && pending.Count > 0) { frames.Add(pending.ToArray()); pending.Clear(); }
+        int capacity = (pendingCount + samples.Length * 2) / FrameBytes + (finish && (pendingCount + samples.Length * 2) % FrameBytes != 0 ? 1 : 0);
+        var frames = new List<byte[]>(capacity);
+        if (BitConverter.IsLittleEndian)
+        {
+            ReadOnlySpan<byte> raw = MemoryMarshal.AsBytes(samples);
+            int offset = 0;
+            while (offset < raw.Length)
+            {
+                if (pendingCount == 0 && raw.Length - offset >= FrameBytes)
+                {
+                    frames.Add(raw.Slice(offset, FrameBytes).ToArray());
+                    offset += FrameBytes;
+                    continue;
+                }
+                int take = Math.Min(FrameBytes - pendingCount, raw.Length - offset);
+                raw.Slice(offset, take).CopyTo(pending.AsSpan(pendingCount, take));
+                pendingCount += take;
+                offset += take;
+                if (pendingCount == FrameBytes)
+                {
+                    frames.Add(pending.ToArray());
+                    pendingCount = 0;
+                }
+            }
+        }
+        else
+        {
+            foreach (short value in samples)
+            {
+                pending[pendingCount++] = (byte)value;
+                pending[pendingCount++] = (byte)(value >> 8);
+                if (pendingCount == FrameBytes)
+                {
+                    frames.Add(pending.ToArray());
+                    pendingCount = 0;
+                }
+            }
+        }
+        if (finish && pendingCount > 0)
+        {
+            frames.Add(pending.AsSpan(0, pendingCount).ToArray());
+            pendingCount = 0;
+        }
         return frames;
     }
 }

@@ -19,11 +19,12 @@ internal sealed class OverlayTopmostGuard : IDisposable
         timer.Tick += CheckTopmost;
     }
 
-    public void Start()
+    public void Start(bool immediate = false)
     {
         if (disposed) return;
-        if (!timer.IsEnabled) timer.Start();
-        CheckTopmost(null, null);
+        bool started = !timer.IsEnabled;
+        if (started) timer.Start();
+        if (started || immediate) CheckTopmost(null, null);
     }
 
     public void Stop() => timer.Stop();

@@ -20,11 +20,27 @@ public sealed class AudioEnvironmentAnalyzer
 {
     private readonly object sync = new();
     private readonly double[] levels = new double[400];
+    private readonly double[] scratch = new double[400];
     private readonly int[] clipping = new int[400];
-    private int count, next, samples, clipped;
+    private int count, next, samples, clipped, totalClipped;
     private double sum, squares;
+    private bool dirty;
     private AudioEnvironment snapshot = AudioEnvironment.Empty;
-    public AudioEnvironment Snapshot { get { lock(sync) return snapshot; } }
+    public AudioEnvironment Snapshot
+    {
+        get
+        {
+            lock (sync)
+            {
+                if (dirty)
+                {
+                    snapshot = Estimate();
+                    dirty = false;
+                }
+                return snapshot;
+            }
+        }
+    }
 
     public void Add(ReadOnlySpan<byte> pcm)
     {
@@ -39,19 +55,21 @@ public sealed class AudioEnvironmentAnalyzer
                 // Remove DC offset from the energy estimate only; never alter uploaded PCM.
                 double power=Math.Max(0,squares/320-Math.Pow(sum/320,2));
                 levels[next]=Math.Max(-96,10*Math.Log10(Math.Max(power,1e-12)));
-                clipping[next]=clipped;next=(next+1)%levels.Length;count=Math.Min(count+1,levels.Length);
+                if(count==levels.Length)totalClipped-=clipping[next];
+                clipping[next]=clipped;totalClipped+=clipped;
+                next=(next+1)%levels.Length;count=Math.Min(count+1,levels.Length);
                 samples=clipped=0;sum=squares=0;
+                dirty=true;
             }
-            snapshot=Estimate();
         }
     }
 
     private AudioEnvironment Estimate()
     {
         if(count==0)return AudioEnvironment.Empty;
-        var sorted=levels.AsSpan(0,count).ToArray();Array.Sort(sorted);
-        double noise=sorted[(count-1)/5],active=sorted[(count-1)*9/10],contrast=active-noise;
-        double clip=clipping.Take(count).Sum()/(count*320.0);
+        levels.AsSpan(0,count).CopyTo(scratch);Array.Sort(scratch,0,count);
+        double noise=scratch[(count-1)/5],active=scratch[(count-1)*9/10],contrast=active-noise;
+        double clip=totalClipped/(count*320.0);
         // Require sustained modulation: a keyboard click alone must not select a speech profile.
         int run=0,longest=0;
         int oldest=count==levels.Length?next:0;

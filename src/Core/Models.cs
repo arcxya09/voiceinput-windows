@@ -239,6 +239,22 @@ public static class TranscriptText
     }
     public static string Render(IEnumerable<SegmentData> segments)
     {
+        if (segments is IReadOnlyList<SegmentData> list && IsOrdered(list))
+        {
+            var fast = new StringBuilder();
+            for (int i = 0; i < list.Count; i++)
+            {
+                var s = list[i];
+                if (s.OutputState != OutputState.Published || s.FinalText.Length == 0) continue;
+                if (fast.Length > 0)
+                {
+                    if (s.ParagraphBefore) fast.Append("\r\n\r\n");
+                    else if (IsLatinNumber(fast[^1]) && IsLatinNumber(s.FinalText[0])) fast.Append(' ');
+                }
+                fast.Append(s.FinalText);
+            }
+            return fast.ToString();
+        }
         var b = new StringBuilder();
         foreach (var s in segments.Where(s => s.OutputState == OutputState.Published).OrderBy(s => s.TaskOrder).ThenBy(s => s.SentenceId))
         {
@@ -251,6 +267,16 @@ public static class TranscriptText
             b.Append(s.FinalText);
         }
         return b.ToString();
+    }
+    private static bool IsOrdered(IReadOnlyList<SegmentData> list)
+    {
+        for (int i = 1; i < list.Count; i++)
+        {
+            var prev = list[i - 1]; var curr = list[i];
+            if (curr.TaskOrder < prev.TaskOrder || (curr.TaskOrder == prev.TaskOrder && curr.SentenceId < prev.SentenceId))
+                return false;
+        }
+        return true;
     }
     private static bool IsLatinNumber(char c) => c is >= 'a' and <= 'z' or >= 'A' and <= 'Z' or >= '0' and <= '9';
 }
