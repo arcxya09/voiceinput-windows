@@ -79,8 +79,11 @@ internal static class Program
                     // foreground. An explicit second launch still opens it.
                     if (!IsStartupLaunch)
                     {
-                        var window = FindWindow(null, "语音输入法");
-                        if (window != IntPtr.Zero) { ShowWindow(window, 9); SetForegroundWindow(window); }
+                        if (!WindowForeground.TryActivateExistingInstance("语音输入法"))
+                        {
+                            var window = FindWindow(null, "语音输入法");
+                            if (window != IntPtr.Zero) { ShowWindow(window, 9); SetForegroundWindow(window); }
+                        }
                     }
                     return 0;
                 }

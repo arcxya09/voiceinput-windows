@@ -460,6 +460,9 @@ public static class DesktopSmoke
             Stage("Verify recognition capsule remains above competing native windows");
             await CheckOverlayTopmostAsync(overlay);
             checks.Add("Actual capsule Z order recovers from another topmost window and native demotion without taking focus; completion remains topmost, hides on time, stops maintenance and can show again");
+            Stage("Verify covered Settings window recovers top Z order via click, OpenManager, tray menu, and maximized state");
+            await CheckCoveredMainWindowRecoveryAsync(window);
+            checks.Add("Covered Settings window recovers top Z order on direct click, OpenManager, and tray Settings command while preserving maximized state and clearing WS_EX_TOPMOST");
             Stage("Verify production whole-text paste against isolated external controls");
             checks.AddRange(await InputDeliverySmoke.CheckAsync());
             Stage("Verify non-recursive shutdown UI exception guard against closing-window COM 0x800710DD faults");
@@ -1126,6 +1129,105 @@ public static class DesktopSmoke
         finally
         {
             overlay.Clear();
+            competitor.Close();
+        }
+    }
+
+    private static async Task CheckCoveredMainWindowRecoveryAsync(MainWindow window)
+    {
+        window.ShowPage(3);
+        if (!window.AppWindow.IsVisible) window.AppWindow.Show();
+        await LayoutAsync(window);
+        IntPtr mainHwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
+        Require(GetWindowRect(mainHwnd, out var bounds), "The Settings window bounds could not be read for covered-window verification.");
+
+        var competitor = new Window { Title = "VoiceInput 覆盖窗口回归测试", Content = new Border() };
+        try
+        {
+            IntPtr otherHwnd = WinRT.Interop.WindowNative.GetWindowHandle(competitor);
+            var otherPresenter = Microsoft.UI.Windowing.OverlappedPresenter.Create();
+            otherPresenter.IsAlwaysOnTop = false;
+            competitor.AppWindow.SetPresenter(otherPresenter);
+            competitor.AppWindow.IsShownInSwitchers = false;
+            competitor.AppWindow.MoveAndResize(new RectInt32(
+                bounds.Left + 24,
+                bounds.Top + 24,
+                Math.Max(320, (bounds.Right - bounds.Left) - 48),
+                Math.Max(260, (bounds.Bottom - bounds.Top) - 48)));
+            competitor.Activate();
+            await LayoutAsync(competitor);
+
+            void CoverMainWindow()
+            {
+                WindowForeground.BringToFront(otherHwnd);
+                Require(IsWindowAbove(otherHwnd, mainHwnd) && WindowForeground.IsCoveredByNonTopmostWindow(mainHwnd),
+                    "The covered-window regression did not place a normal competing window above the Settings window.");
+            }
+
+            // 1. Direct pointer click recovery on a partially covered Settings window.
+            CoverMainWindow();
+            Require(WindowForeground.RaiseIfCoveredOnDirectClick(mainHwnd, out _) &&
+                IsWindowAbove(mainHwnd, otherHwnd) && !WindowForeground.IsCoveredByNonTopmostWindow(mainHwnd),
+                "Direct pointer click recovery did not lift the covered Settings window above its covering window.");
+            Require((GetWindowLongPtr(mainHwnd, -20).ToInt64() & 0x8L) == 0,
+                "Direct click recovery left WS_EX_TOPMOST permanently enabled on the main window.");
+            CheckMainWindowFrame(mainHwnd);
+
+            // 2. OpenManager() when the Settings window is already visible (not hidden, not minimized) and covered.
+            CoverMainWindow();
+            window.OpenManager();
+            await LayoutAsync(window);
+            Require(IsWindowAbove(mainHwnd, otherHwnd) && !WindowForeground.IsCoveredByNonTopmostWindow(mainHwnd),
+                "OpenManager failed to raise an already-visible covered Settings window above its covering window.");
+            Require((GetWindowLongPtr(mainHwnd, -20).ToInt64() & 0x8L) == 0,
+                "OpenManager left WS_EX_TOPMOST permanently enabled on the main window.");
+            CheckMainWindowFrame(mainHwnd);
+
+            // 3. TrayMenuWindow Settings command handoff when the Settings window is covered.
+            CoverMainWindow();
+            using (var menu = new TrayMenuWindow(command =>
+            {
+                if (command == TrayMenuCommand.Settings) { window.OpenManager(); window.ShowPage(3); }
+                return Task.CompletedTask;
+            }))
+            {
+                menu.SetState(enabled: true, dictation: false, canChangeMode: true);
+                menu.ShowAtCursor();
+                await LayoutAsync(menu);
+                var settingsButton = Find<Button>(menu, "TraySettings");
+                var settingsPeer = FrameworkElementAutomationPeer.CreatePeerForElement(settingsButton) ?? new ButtonAutomationPeer(settingsButton);
+                Require(settingsPeer.GetPattern(PatternInterface.Invoke) is IInvokeProvider, "The tray Settings button is not invokable.");
+                ((IInvokeProvider)settingsPeer.GetPattern(PatternInterface.Invoke)).Invoke();
+                await UntilAsync(() => !menu.IsOpen && !menu.AppWindow.IsVisible && IsWindowAbove(mainHwnd, otherHwnd),
+                    "Invoking Settings from the tray menu did not dismiss the menu and raise the covered Settings window.");
+                Require((GetWindowLongPtr(mainHwnd, -20).ToInt64() & 0x8L) == 0,
+                    "Tray Settings activation left WS_EX_TOPMOST permanently enabled on the main window.");
+            }
+
+            // 4. Maximized Settings window covered by another window must rise to the top without un-maximizing.
+            if (window.AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter mainPresenter)
+            {
+                mainPresenter.Maximize();
+                await LayoutAsync(window);
+                Require(mainPresenter.State == Microsoft.UI.Windowing.OverlappedPresenterState.Maximized,
+                    "The main window could not enter Maximized state for covered-window verification.");
+                CoverMainWindow();
+                window.OpenManager();
+                await LayoutAsync(window);
+                Require(IsWindowAbove(mainHwnd, otherHwnd) && mainPresenter.State == Microsoft.UI.Windowing.OverlappedPresenterState.Maximized,
+                    "OpenManager failed to raise a covered maximized window or unexpectedly un-maximized it.");
+                mainPresenter.Restore();
+                window.AppWindow.Resize(new SizeInt32(1040, 760));
+                await LayoutAsync(window);
+            }
+        }
+        finally
+        {
+            if (window.AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter { State: Microsoft.UI.Windowing.OverlappedPresenterState.Maximized } p)
+            {
+                p.Restore();
+                window.AppWindow.Resize(new SizeInt32(1040, 760));
+            }
             competitor.Close();
         }
     }

@@ -143,18 +143,24 @@ public partial class MainWindow : Window
         tray=new Forms.NotifyIcon{Icon=trayIcon,Text="语音输入法 · 按住说话",Visible=true};
         tray.MouseUp+=(_,args)=>
         {
+            if(args.Button==Forms.MouseButtons.Left)
+            {
+                UI(()=>{if(shuttingDown)return;trayMenu.HideMenu();OpenManager();});
+                return;
+            }
             if(args.Button!=Forms.MouseButtons.Right)return;
             UI(()=>
             {
-                if(shuttingDown||Dialogs.IsOpen||pickerOpen)return;
+                if(shuttingDown)return;
+                if(Dialogs.IsOpen||pickerOpen){trayMenu.HideMenu();OpenManager();return;}
                 trayMenu.SetState(ptt?.Enabled==true,controller.Settings.DictationOnly,!ManagementBusy);
                 trayMenu.ShowAtCursor();
             });
         };
-        tray.DoubleClick+=(_,_)=>UI(()=>{trayMenu.HideMenu();OpenManager();});
+        tray.DoubleClick+=(_,_)=>UI(()=>{if(!shuttingDown){trayMenu.HideMenu();OpenManager();}});
         tray.BalloonTipClicked+=(_,_)=>UI(()=>UpdateBalloon_Clicked(null,EventArgs.Empty));
     }
-    public void OpenManager(){MarkWindowFocused();Show();if(AppWindow.Presenter is OverlappedPresenter presenter)presenter.Restore();Activate();}
+    public void OpenManager(){if(IsShuttingDown)return;MarkWindowFocused();BringMainWindowToFront();}
     private void EnsureIdle(){if(Volatile.Read(ref managementOperations)>0)throw new InvalidOperationException("管理操作尚未完成，请稍候。");if(correctionBusy)throw new InvalidOperationException("纠错学习操作尚未完成，请稍候。");if(savingSettings||changingProject||changingLearning)throw new InvalidOperationException("设置或项目切换正在保存，请稍候。");if(extractingHistory)throw new InvalidOperationException("全部历史词条提取尚未结束，请先取消或等待完成。");if(generatingTerms||importingGenerated)throw new InvalidOperationException("词库生成或导入尚未结束，请稍候或先取消生成。");if(testingPrompt)throw new InvalidOperationException("提示词试用尚未结束，请稍候。");if(testingConnection)throw new InvalidOperationException("连接测试尚未结束，请稍候。");if(microphoneTesting)throw new InvalidOperationException("麦克风测试尚未结束，请稍候。");if(ptt?.Busy==true)throw new InvalidOperationException("当前输入尚未完成，请松开快捷键并等待结果后再操作。");}
     private async Task Safe(Func<Task> fn)
     {
