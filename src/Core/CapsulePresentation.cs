@@ -3,6 +3,8 @@ namespace RealtimeTranscription.Core;
 /// <summary>Compact terminal labels come from delivery results, never inferred from prose.</summary>
 public static class CapsulePresentation
 {
+    public static bool IsDirectDelivery(string? state) => state is "Sent" or "PasteSent";
+
     public static TimeSpan CompletionDuration(string? state) => TimeSpan.FromMilliseconds(state switch
     {
         "Sent" or "PasteSent" => 450,
@@ -25,6 +27,20 @@ public static class CapsulePresentation
         "Unknown" => "请核对",
         "Empty" => "无文字",
         _ => "结束"
+    };
+
+    public static string TerminalText(string status, string recognizedText, string? deliveryState) => deliveryState switch
+    {
+        "Sent" or "PasteSent" => recognizedText,
+        "Copied" => "已复制到剪贴板",
+        "Cancelled" => "已取消",
+        "Empty" => "未识别到文字",
+        "CopyFailed" => "复制失败，请在主窗口复制",
+        "Dictated" or "Blocked" => recognizedText.Length > 0 ? $"待复制 · {recognizedText}" : EmptyPreview(status, true, deliveryState),
+        "Partial" => recognizedText.Length > 0 ? $"部分输入 · {recognizedText}" : "部分输入，请核对",
+        "Unknown" => recognizedText.Length > 0 ? $"请核对 · {recognizedText}" : "输入结果请核对",
+        "StartFailed" or "Failed" => EmptyPreview(status, true, deliveryState),
+        _ => recognizedText.Length > 0 ? recognizedText : EmptyPreview(status, true, deliveryState)
     };
 
     public static string EmptyPreview(string status, bool completed, string? state) =>

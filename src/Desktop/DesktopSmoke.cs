@@ -393,17 +393,30 @@ public static class DesktopSmoke
             overlay = new VoiceOverlay();
             IntPtr foreground = GetForegroundWindow();
             overlay.BeginTurn();
+            overlay.SetMeter(.68f, true);
             await LayoutAsync(overlay);
-            Require(IsPreparingText(Find<TextBlock>(overlay, "OverlayPreview").Text),
-                "The first-show capsule does not display a readable short listening status.");
+            IntPtr hwnd = WinRT.Interop.WindowNative.GetWindowHandle(overlay);
+            Require(overlay.IsMiniWaveMode && Find<TextBlock>(overlay, "OverlayPreview").Text.Length == 0,
+                "The initial listening capsule is not a clean wave-only mini pill.");
+            Require(FindVisual<TextBlock>((FrameworkElement)overlay.Content, "OverlayElapsed") == null,
+                "The capsule still renders the removed recording duration label.");
+            CheckCapsuleLayout(overlay);
+            var miniCapture = CaptureDesktopWindow(hwnd);
+
             await CheckPreviewLifecycleAsync(overlay);
-            checks.Add("First-show and empty notices display readable text; status-only cancellation/completion retain recognized words; repeated turns and hidden-window updates refresh the native preview");
+            checks.Add("Initial listening shows a centered mini sound-bar capsule without timer clutter; width expands smoothly with recognized speech up to the max ceiling");
+
+            overlay.BeginTurn();
             overlay.SetMeter(.62f, true);
+            await LayoutAsync(overlay);
+            overlay.Update("正在聆听", "你好，正在输入");
+            await LayoutAsync(overlay);
+            var growingCapture = CaptureDesktopWindow(hwnd);
+
             const string ending = "最新结果👨‍👩‍👧‍👦";
             string longText = string.Concat(Enumerable.Repeat("连续识别𠀀👩🏽‍🔬e\u0301", 40)) + ending;
             overlay.Update("正在聆听", longText);
             await LayoutAsync(overlay);
-            IntPtr hwnd = WinRT.Interop.WindowNative.GetWindowHandle(overlay);
             long style = GetWindowLongPtr(hwnd, -20).ToInt64();
             Require(hwnd != IntPtr.Zero && (style & 0x08000000) != 0 && (style & 0x20) != 0, "The voice overlay is missing its non-activation or pointer pass-through safeguards.");
             Require(foreground == IntPtr.Zero || GetForegroundWindow() == foreground, "The voice overlay changed foreground focus.");
@@ -424,26 +437,27 @@ public static class DesktopSmoke
             Require(suffix.EndsWith(ending, StringComparison.Ordinal) && longText.EndsWith(suffix, StringComparison.Ordinal), "The compact preview is not showing the latest transcript suffix.");
             int boundary = longText.Length - suffix.Length;
             Require(StringInfo.ParseCombiningCharacters(longText).Contains(boundary), "The compact preview split a Unicode grapheme.");
-            checks.Add($"Actual single-line translucent black capsule is {VoiceOverlay.WidthDip:F0} by {VoiceOverlay.HeightDip:F0} DIPs with a {VoiceOverlay.ShadowPaddingDip:F0} DIP transparent margin, centered above the taskbar without taking focus or pointer input");
+            checks.Add($"Animated translucent black capsule grows smoothly from {VoiceOverlay.MiniWidthDip:F0} to {VoiceOverlay.MaxWidthDip:F0} by {VoiceOverlay.HeightDip:F0} DIPs inside a fixed transparent canvas above the taskbar without taking focus or pointer input");
             checks.Add("Desktop captures verify transparent outer corners, semicircular cutouts, and translucent dark interior blending the desktop background");
             if (popupNativeFramesPassed && trayDesktopSurfacePassed)
                 checks.Add("The tray retains its native DWM frame and opaque light/dark surfaces; the capsule uses an independent frame-free host with no hard-edged GDI region");
-            checks.Add("Long live previews stay on one line and retain complete Unicode graphemes at the transcript tail");
+            checks.Add("Long live previews cap at maximum capsule width on one line and retain complete Unicode graphemes with leading ellipsis");
 
-            var overlayImages = new List<Pixels> { CaptureDesktopWindow(hwnd) };
+            var overlayImages = new List<Pixels> { miniCapture, growingCapture, CaptureDesktopWindow(hwnd) };
             overlay.SetMeter(0, false);
             overlay.Update("正在整理", "全文整理完成后将输入原位置");
             await LayoutAsync(overlay);
             Require(preview.Text == "全文整理完成后将输入原位置", "Long-to-short preview retained a stale measurement.");
+            overlay.Update("已复制到剪贴板", longText, dismiss: true, deliveryState: "Copied");
+            await LayoutAsync(overlay);
+            Require(preview.Text == "已复制到剪贴板", "Option A clipboard feedback did not display compact copied confirmation.");
             overlayImages.Add(CaptureDesktopWindow(hwnd));
             overlay.Update("已完成", "识别结果已保留，可打开管理窗口复制。", dismiss: true);
-            await LayoutAsync(overlay);
-            overlayImages.Add(CaptureDesktopWindow(hwnd));
             overlay.SetPersistentWarning("1 项保存失败，请打开管理窗口重试保存或复制正文。");
             await LayoutAsync(overlay);
             var warned = CheckOverlayBounds(overlay);
             Require(warned.Right - warned.Left == original.Right - original.Left && warned.Bottom - warned.Top == original.Bottom - original.Top,
-                "A persistent save warning changed the compact overlay dimensions.");
+                "A persistent save warning resized the transparent overlay host HWND.");
             Require(Find<TextBlock>(overlay, "OverlayWarning").Visibility == Visibility.Visible, "The persistent save warning is hidden.");
             Require(foreground == IntPtr.Zero || GetForegroundWindow() == foreground, "An overlay state transition changed foreground focus.");
             overlayImages.Add(CaptureDesktopWindow(hwnd));
@@ -454,8 +468,7 @@ public static class DesktopSmoke
             overlay.SetPersistentWarning("");
             await UntilAsync(() => !overlay.AppWindow.IsVisible,
                 "Clearing the last save warning did not resume normal capsule dismissal.");
-            checks.Add("Listening, processing, completion and save warnings keep the same capsule footprint and focus; save warnings stay visible until cleared");
-            checks.Add("Terminal badges distinguish sent, dictation-only, blocked, canceled, partial, unknown and empty results without inferring success from status text");
+            checks.Add("Option A completion dismisses direct Sent/PasteSent turns cleanly without status noise, while Copied/Cancelled/Empty/error/unsaved states show compact icon feedback");
             overlay.Clear();
             Stage("Verify recognition capsule remains above competing native windows");
             await CheckOverlayTopmostAsync(overlay);
@@ -567,7 +580,7 @@ public static class DesktopSmoke
         var root = (FrameworkElement)window.Content;
         await UntilAsync(() => root.XamlRoot != null && root.ActualWidth > 0 && root.ActualHeight > 0, "The WinUI window content did not attach to a visible XamlRoot.");
         root.UpdateLayout();
-        await Task.Delay(150);
+        await Task.Delay(210);
         root.UpdateLayout();
     }
 
@@ -821,7 +834,7 @@ public static class DesktopSmoke
             await UntilAsync(() => preview.Text == "上一轮", "Fade fixture did not appear.");
             await Task.Delay(500);
             source.Start("fade-new-turn");
-            await UntilAsync(() => IsPreparingText(preview.Text), "Next turn did not reset a pending fade.");
+            await UntilAsync(() => overlay.IsMiniWaveMode && preview.Text.Length == 0, "Next turn did not reset a pending fade to the mini sound-bar capsule.");
             await Task.Delay(350);
             Require(overlay.AppWindow.IsVisible, "The previous turn's fade hid an active turn.");
 
@@ -829,7 +842,7 @@ public static class DesktopSmoke
             source.Start(nextTurn);
             source.Complete(completed);
             source.Remind(new("旧轮次提示", session.Id));
-            await UntilAsync(() => IsPreparingText(preview.Text), "An older turn contaminated the next turn's empty preview.");
+            await UntilAsync(() => overlay.IsMiniWaveMode && preview.Text.Length == 0, "An older turn contaminated the next turn's initial mini capsule.");
             Require(status.Text == "准备麦克风…", "A late completion changed the next turn's status.");
             source.Complete(new(nextTurn, "本轮已取消", "取消后保留最后一句"));
             await UntilAsync(() => preview.Text == "取消后保留最后一句", "Cancellation lost its final confirmed words.");
@@ -859,7 +872,9 @@ public static class DesktopSmoke
 
     private static async Task CheckPreviewLifecycleAsync(VoiceOverlay overlay)
     {
+        var root = Find<Border>(overlay, "OverlayRoot");
         var preview = Find<TextBlock>(overlay, "OverlayPreview");
+        var status = Find<TextBlock>(overlay, "OverlayStatus");
         var panel = (TailPreviewPanel)VisualTreeHelper.GetParent(preview);
         var startupPreview = new VoicePreviewState();
         const string startupTurn = "startup-feedback-smoke";
@@ -867,22 +882,38 @@ public static class DesktopSmoke
         var connecting = new TranscriptSnapshot(new SessionData { Id = startupTurn }, [], CaptureState.Connecting, 0, 0, "识别服务尚未连接");
         foreach (var phase in new[]
         {
-            (Snapshot: connecting, Text: "准备麦克风…"),
-            (Snapshot: connecting with { LocalAudioReady = true }, Text: "正在聆听"),
-            (Snapshot: connecting with { LocalAudioReady = true, CaptureReleased = true }, Text: "正在整理…")
+            (Snapshot: connecting, ExpectedStatus: "准备麦克风"),
+            (Snapshot: connecting with { LocalAudioReady = true }, ExpectedStatus: "正在听"),
+            (Snapshot: connecting with { LocalAudioReady = true, CaptureReleased = true }, ExpectedStatus: "尾句处理中")
         })
         {
             var frame = startupPreview.Snapshot(phase.Snapshot, true, true, false)!;
             overlay.Update(frame.Status, frame.Text, frame.Dismiss);
             await LayoutAsync(overlay);
-            Require(preview.Text == phase.Text, "The native capsule waited for cloud readiness or restored listening after release.");
+            Require(overlay.IsMiniWaveMode && preview.Text.Length == 0 && status.Text == phase.ExpectedStatus,
+                "Before speech arrives, the capsule did not stay in its clean wave-only mini mode.");
+            CheckCapsuleLayout(overlay);
         }
-        foreach (string sample in new[] { "你好", "正在测试实时文字预览", "12C(α,γ)16O", "新的结果" })
+
+        // Verify monotonic capsule width growth as recognized speech lengthens.
+        double miniWidth = root.ActualWidth;
+        double prevWidth = miniWidth;
+        foreach (string sample in new[] { "你好", "12C(α,γ)16O", "正在测试实时文字预览" })
         {
             overlay.Update("正在聆听", sample);
             await LayoutAsync(overlay);
-            Require(preview.Text == sample, "The native preview did not render the complete short text: " + sample);
+            Require(preview.Text == sample && !overlay.IsMiniWaveMode,
+                "The native preview did not render the complete short text: " + sample);
+            Require(root.ActualWidth > prevWidth + 8,
+                $"Capsule width did not grow with longer speech '{sample}' ({prevWidth:F1} -> {root.ActualWidth:F1} DIPs).");
+            prevWidth = root.ActualWidth;
+            CheckCapsuleLayout(overlay);
         }
+        overlay.Update("正在聆听", "新的结果");
+        await LayoutAsync(overlay);
+        Require(preview.Text == "新的结果" && root.ActualWidth < prevWidth - 15 && root.ActualWidth > miniWidth + 10,
+            "Capsule width did not contract smoothly when text became shorter.");
+
         string recognized = preview.Text;
         overlay.Update("检测到其他按键或鼠标操作，本轮停止自动输入。", dismiss: true);
         await LayoutAsync(overlay);
@@ -891,38 +922,51 @@ public static class DesktopSmoke
         await LayoutAsync(overlay);
         Require(preview.Text == recognized, "A status-only completion erased the recognized preview.");
 
-        var badge = Find<TextBlock>(overlay, "OverlayElapsed");
-        foreach (var terminal in new[]
+        foreach (string state in new[] { "Sent", "PasteSent", "Copied", "Dictated", "Cancelled", "Blocked", "Partial", "Unknown", "Empty" })
         {
-            (State: "Sent", Label: "已输入"), (State: "PasteSent", Label: "已发起粘贴"), (State: "Dictated", Label: "待复制"),
-            (State: "Cancelled", Label: "已取消"), (State: "Blocked", Label: "待复制"),
-            (State: "Partial", Label: "部分输入"), (State: "Unknown", Label: "请核对"),
-            (State: "Empty", Label: "无文字")
-        })
-        {
-            overlay.Update("终态反馈", recognized, true, terminal.State);
+            overlay.Update("终态反馈", recognized, true, state);
             await LayoutAsync(overlay);
-            Require(preview.Text == recognized && badge.Text == terminal.Label,
-                "The terminal capsule lost the transcript or misreported delivery state " + terminal.State + ".");
-            Require(!badge.IsTextTrimmed, "The capsule clipped its terminal label " + terminal.State + ".");
-            Require(!IsVisibleWithin(Find<TextBlock>(overlay, "OverlayStatus"), (FrameworkElement)overlay.Content),
-                "A terminal result restored the old second status row.");
+            string expectedText = CapsulePresentation.TerminalText("终态反馈", recognized, state);
+            Require(preview.Text == expectedText,
+                $"Option A terminal capsule text mismatch for {state}: expected '{expectedText}', actual '{preview.Text}'.");
+            Require(!IsVisibleWithin(status, (FrameworkElement)overlay.Content),
+                "A terminal result restored the hidden automation status row.");
+            var completionIcon = Find<TextBlock>(overlay, "OverlayCompletion");
+            bool expectIcon = !CapsulePresentation.IsDirectDelivery(state);
+            Require((completionIcon.Visibility == Visibility.Visible) == expectIcon,
+                $"Option A completion icon visibility mismatch for delivery state {state}.");
             CheckCapsuleLayout(overlay);
         }
         overlay.Update("听写完成", recognized, dismiss: true);
         await LayoutAsync(overlay);
-        Require(badge.Text == "结束", "A notice without a delivery state guessed a successful input result.");
+        Require(preview.Text == recognized, "A notice without a delivery state lost the recognized words.");
+
+        // Verify smooth width animation begins from mini width rather than jumping in 0 ms when animations are enabled.
+        const string tail = "最新词";
+        string repeated = string.Concat(Enumerable.Repeat("中文测量👩🏽‍🔬e\u0301", 20)) + tail;
+        overlay.BeginTurn();
+        await LayoutAsync(overlay);
+        bool animationsActive = new UISettings().AnimationsEnabled && !new AccessibilitySettings().HighContrast;
+        overlay.Update("正在聆听", repeated);
+        if (animationsActive)
+        {
+            Require(overlay.CurrentCapsuleWidthDip < overlay.TargetCapsuleWidthDip - 30,
+                "Capsule width jumped instantaneously instead of animating smoothly from mini to max width.");
+        }
+        await LayoutAsync(overlay);
+        double settledMaxWidth = root.ActualWidth;
+        Require(Math.Abs(settledMaxWidth - overlay.TargetCapsuleWidthDip) <= 1.5,
+            "Capsule width animation did not settle to its target ceiling.");
 
         double fontSize = preview.FontSize;
         double capsuleViewport = panel.ActualWidth;
-        Require(capsuleViewport > 0 && capsuleViewport < 280, "The single-line preview did not reserve space for its audio meter and timer.");
-        const string tail = "最新词";
-        string repeated = string.Concat(Enumerable.Repeat("中文测量👩🏽‍🔬e\u0301", 20)) + tail;
+        Require(capsuleViewport > 150 && capsuleViewport < VoiceOverlay.MaxWidthDip,
+            $"The expanded text viewport ({capsuleViewport:F1} DIPs) is outside expected bounds.");
         foreach (double multiplier in new[] { 1.0, 1.25, 1.5, 2.0 })
         {
             preview.FontSize = fontSize * multiplier;
-            panel.InvalidateTextMetrics();
             overlay.Update("正在聆听", repeated);
+            panel.InvalidateTextMetrics();
             foreach (double width in new[] { 0.0, 160.0, capsuleViewport, 240.0, capsuleViewport })
             {
                 panel.InvalidateMeasure();
@@ -938,7 +982,7 @@ public static class DesktopSmoke
                 }
             }
             overlay.Update("正在聆听", "你好");
-            panel.InvalidateMeasure();
+            panel.InvalidateTextMetrics();
             panel.Measure(new Windows.Foundation.Size(capsuleViewport, 80));
             panel.Arrange(new Windows.Foundation.Rect(0, 0, capsuleViewport, 80));
             Require(preview.Text == "你好", "Long-to-short text retained an old width or an ellipsis.");
@@ -951,13 +995,13 @@ public static class DesktopSmoke
         Require(preview.Text == "隐藏后重新显示", "Showing a hidden overlay retained stale preview layout.");
         overlay.BeginTurn();
         await LayoutAsync(overlay);
-        Require(IsPreparingText(preview.Text), "A new turn retained the preceding turn's words.");
+        Require(overlay.IsMiniWaveMode && preview.Text.Length == 0, "A new turn retained the preceding turn's words instead of resetting to the mini wave capsule.");
         overlay.Update("本轮已取消", text: "", dismiss: true);
         await LayoutAsync(overlay);
         Require(IsEmptyCompletionText(preview.Text, "本轮已取消"), "An empty canceled turn showed an ellipsis instead of readable feedback.");
         overlay.BeginTurn();
         await LayoutAsync(overlay);
-        Console.WriteLine($"Preview regression: rooted WinUI layout at 0/160/240 and the actual {capsuleViewport:F2} DIP capsule viewport, font multipliers 1/1.25/1.5/2 passed. These are layout tests, not physical monitor-DPI changes.");
+        Console.WriteLine($"Preview regression: dynamic mini ({miniWidth:F1} DIP) -> max ({settledMaxWidth:F1} DIP), rooted WinUI layout at 0/160/240 and {capsuleViewport:F2} DIP viewport, font multipliers 1/1.25/1.5/2 passed.");
     }
 
     private static bool IsPreparingText(string text) => text is "准备麦克风…" or "正在聆听";
@@ -977,24 +1021,26 @@ public static class DesktopSmoke
         double scale = Math.Max(96, GetDpiForWindow(hwnd)) / 96.0;
         int width = rectangle.Right - rectangle.Left, height = rectangle.Bottom - rectangle.Top;
         double textScale = new UISettings().TextScaleFactor;
-        const double expectedWidth = VoiceOverlay.WidthDip, expectedHeight = VoiceOverlay.HeightDip;
+        const double minWidth = VoiceOverlay.MiniWidthDip, maxWidth = VoiceOverlay.MaxWidthDip, expectedHeight = VoiceOverlay.HeightDip;
         const double pad = VoiceOverlay.ShadowPaddingDip;
-        const double expectedHostWidth = expectedWidth + 2 * pad, expectedHostHeight = expectedHeight + 2 * pad;
+        const double expectedHostWidth = maxWidth + 2 * pad, expectedHostHeight = expectedHeight + 2 * pad;
         if (textScale <= 1.01)
         {
-            Require(Math.Abs(root.ActualWidth - expectedWidth) <= 1 && Math.Abs(root.ActualHeight - expectedHeight) <= 1,
-                $"The visible capsule does not fit its {expectedWidth:F0} by {expectedHeight:F0} DIP footprint ({root.ActualWidth:F2} by {root.ActualHeight:F2}).");
+            Require(root.ActualWidth >= minWidth - 1 && root.ActualWidth <= maxWidth + 1 &&
+                Math.Abs(root.ActualWidth - overlay.TargetCapsuleWidthDip) <= 1.5 &&
+                Math.Abs(root.ActualHeight - expectedHeight) <= 1,
+                $"The visible dynamic capsule ({root.ActualWidth:F2} by {root.ActualHeight:F2}) does not match its target ({overlay.TargetCapsuleWidthDip:F2} within {minWidth:F0}..{maxWidth:F0} by {expectedHeight:F0} DIPs).");
             Require(Math.Abs(width / scale - expectedHostWidth) <= 2 && Math.Abs(height / scale - expectedHostHeight) <= 2,
-                $"The transparent host does not leave a {pad:F0} DIP margin around the capsule.");
+                $"The transparent host canvas does not match {expectedHostWidth:F0} by {expectedHostHeight:F0} DIPs.");
         }
-        else Require(root.ActualWidth >= expectedWidth - 1 && root.ActualHeight >= expectedHeight - 1,
+        else Require(root.ActualWidth >= minWidth - 1 && root.ActualHeight >= expectedHeight - 1,
             "Windows text scaling made the capsule smaller than its readable default.");
         var surfaceBounds = root.TransformToVisual(host).TransformBounds(
             new Windows.Foundation.Rect(0, 0, root.ActualWidth, root.ActualHeight));
-        Require(Math.Abs(surfaceBounds.Left - pad) <= 1 && Math.Abs(surfaceBounds.Top - pad) <= 1 &&
-            Math.Abs(host.ActualWidth - surfaceBounds.Right - pad) <= 1 &&
-            Math.Abs(host.ActualHeight - surfaceBounds.Bottom - pad) <= 1,
-            "The capsule does not have symmetric transparent margin inside its host.");
+        Require(surfaceBounds.Left >= pad - 1 && host.ActualWidth - surfaceBounds.Right >= pad - 1 &&
+            Math.Abs((surfaceBounds.Left + surfaceBounds.Right) - host.ActualWidth) <= 2 &&
+            Math.Abs(surfaceBounds.Top - pad) <= 1 && Math.Abs(host.ActualHeight - surfaceBounds.Bottom - pad) <= 1,
+            "The dynamic capsule is not symmetrically centered inside its transparent host canvas.");
         Require(Math.Abs((rectangle.Left + rectangle.Right) - (info.Work.Left + info.Work.Right)) <= 2,
             "The overlay is not horizontally centered on its monitor work area.");
         double visibleBottom = rectangle.Top + surfaceBounds.Bottom * scale;
@@ -1009,32 +1055,43 @@ public static class DesktopSmoke
         var host = Find<FrameworkElement>(overlay, "OverlayHost");
         var preview = Find<TextBlock>(overlay, "OverlayPreview");
         var panel = (TailPreviewPanel)VisualTreeHelper.GetParent(preview);
-        var timer = Find<TextBlock>(overlay, "OverlayElapsed");
+        var indicators = Find<FrameworkElement>(overlay, "OverlayIndicators");
+        var wave = Find<FrameworkElement>(overlay, "OverlayWave");
         var status = Find<TextBlock>(overlay, "OverlayStatus");
-        Require(!IsVisibleWithin(status, host), "The old separate status row remains visible in the single-line capsule.");
-        Require(preview.Opacity == 1 && preview.TextWrapping == TextWrapping.NoWrap && preview.MaxLines == 1,
-            "The capsule's text is translucent or can grow into a second line.");
+        Require(!IsVisibleWithin(status, host), "The hidden automation status row became visible in the single-line capsule.");
+        Require(FindVisual<TextBlock>(host, "OverlayElapsed") == null, "The removed duration timer reappeared in the capsule.");
         Require(root.CornerRadius.TopLeft >= root.ActualHeight / 2 - 1 &&
             root.CornerRadius.TopRight >= root.ActualHeight / 2 - 1 &&
             root.CornerRadius.BottomLeft >= root.ActualHeight / 2 - 1 &&
             root.CornerRadius.BottomRight >= root.ActualHeight / 2 - 1,
             "The capsule does not have semicircular ends.");
-        var textBounds = preview.TransformToVisual(root).TransformBounds(
-            new Windows.Foundation.Rect(0, 0, preview.ActualWidth, preview.ActualHeight));
-        var panelBounds = panel.TransformToVisual(root).TransformBounds(
-            new Windows.Foundation.Rect(0, 0, panel.ActualWidth, panel.ActualHeight));
-        Require(Math.Abs((panelBounds.Left + panelBounds.Right) / 2 - root.ActualWidth / 2) <= 1 &&
-            Math.Abs((panelBounds.Top + panelBounds.Bottom) / 2 - root.ActualHeight / 2) <= 1,
-            "The preview viewport is not centered inside the capsule.");
-        Require(textBounds.Left >= panelBounds.Left - 1 && textBounds.Right <= panelBounds.Right + 1 &&
-            textBounds.Top >= -1 && textBounds.Bottom <= root.ActualHeight + 1,
-            "The rendered preview exceeds the capsule's text viewport.");
-        if (IsVisibleWithin(timer, host) && timer.ActualWidth > 0)
+        if (overlay.IsMiniWaveMode)
         {
-            var timerBounds = timer.TransformToVisual(root).TransformBounds(
-                new Windows.Foundation.Rect(0, 0, timer.ActualWidth, timer.ActualHeight));
-            Require(timerBounds.Left >= panelBounds.Right - 1 && timerBounds.Right <= root.ActualWidth + 1,
-                "The elapsed time overlaps the recognized words or escapes the capsule.");
+            Require(wave.Visibility == Visibility.Visible && panel.Visibility == Visibility.Collapsed,
+                "Mini wave capsule mode hid its sound bars or exposed empty text space.");
+            var waveBounds = wave.TransformToVisual(root).TransformBounds(
+                new Windows.Foundation.Rect(0, 0, wave.ActualWidth, wave.ActualHeight));
+            Require(Math.Abs((waveBounds.Left + waveBounds.Right) / 2 - root.ActualWidth / 2) <= 2 &&
+                Math.Abs((waveBounds.Top + waveBounds.Bottom) / 2 - root.ActualHeight / 2) <= 2,
+                "The mini capsule's sound bars are not centered inside the pill.");
+        }
+        else
+        {
+            Require(preview.Opacity == 1 && preview.TextWrapping == TextWrapping.NoWrap && preview.MaxLines == 1,
+                "The capsule's text is translucent or can grow into a second line.");
+            var indicatorBounds = indicators.TransformToVisual(root).TransformBounds(
+                new Windows.Foundation.Rect(0, 0, indicators.ActualWidth, indicators.ActualHeight));
+            var textBounds = preview.TransformToVisual(root).TransformBounds(
+                new Windows.Foundation.Rect(0, 0, preview.ActualWidth, preview.ActualHeight));
+            var panelBounds = panel.TransformToVisual(root).TransformBounds(
+                new Windows.Foundation.Rect(0, 0, panel.ActualWidth, panel.ActualHeight));
+            Require(Math.Abs((panelBounds.Top + panelBounds.Bottom) / 2 - root.ActualHeight / 2) <= 2,
+                "The preview viewport is not vertically centered inside the capsule.");
+            Require(panelBounds.Left >= indicatorBounds.Right - 1,
+                "The left sound bars/icon overlap the recognized words.");
+            Require(textBounds.Left >= panelBounds.Left - 1 && textBounds.Right <= panelBounds.Right + 1.5 &&
+                textBounds.Top >= -1 && textBounds.Bottom <= root.ActualHeight + 1,
+                "The rendered preview exceeds the capsule's text viewport.");
         }
         Require(AutomationProperties.GetName(root).Length > 0,
             "The status hidden from the single visual line is unavailable to assistive technology.");

@@ -42,6 +42,23 @@ internal static class CapsuleRegression
             Check(CapsulePresentation.EmptyPreview("没有需要输入的文字", true, "Empty") == "本轮尚未识别到文字");
             return Task.CompletedTask;
         });
+        await test("方案A极简终态展示：直接上屏不追加冗余状态字，复制/取消/空语音/异常展示精简反馈", () =>
+        {
+            Check(CapsulePresentation.IsDirectDelivery("Sent") && CapsulePresentation.IsDirectDelivery("PasteSent"));
+            Check(!CapsulePresentation.IsDirectDelivery("Copied") && !CapsulePresentation.IsDirectDelivery("Cancelled") && !CapsulePresentation.IsDirectDelivery(null));
+            Check(CapsulePresentation.TerminalText("已输入", "今天下午开会", "Sent") == "今天下午开会");
+            Check(CapsulePresentation.TerminalText("已发起粘贴", "今天下午开会", "PasteSent") == "今天下午开会");
+            Check(CapsulePresentation.TerminalText("已输入", "", "Sent") == "");
+            Check(CapsulePresentation.TerminalText("已复制", "今天下午开会", "Copied") == "已复制到剪贴板");
+            Check(CapsulePresentation.TerminalText("本轮输入已取消。", "半句草稿", "Cancelled") == "已取消");
+            Check(CapsulePresentation.TerminalText("没有需要输入的文字。", "", "Empty") == "未识别到文字");
+            Check(CapsulePresentation.TerminalText("连接失败，请检查网络", "", "Blocked") == "连接失败，请检查网络");
+            Check(CapsulePresentation.TerminalText("失去焦点", "保留正文", "Blocked") == "待复制 · 保留正文");
+            Check(CapsulePresentation.TerminalText("部分输入", "保留正文", "Partial") == "部分输入 · 保留正文");
+            Check(CapsulePresentation.TerminalText("结果未知", "保留正文", "Unknown") == "请核对 · 保留正文");
+            Check(CapsulePresentation.TerminalText("麦克风不可用", "", "StartFailed") == "麦克风不可用");
+            return Task.CompletedTask;
+        });
         await test("热路径缓存与零拷贝分帧：片段索引、声学滑窗覆盖与PCM分帧保持严格一致", () =>
         {
             // 1. PcmFramer random chunk boundaries match little-endian PCM16 stream byte-for-byte.

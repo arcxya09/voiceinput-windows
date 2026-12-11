@@ -462,6 +462,13 @@ internal static class UpdateRegression
             Check(GitHubUpdates.ParseRelease(v304, new(3, 0, 2, 0), currentIsPrerelease: false)?.Tag == "v3.0.4", "3.0.2 正式版应能直接升级至 v3.0.4");
             Check(GitHubUpdates.ParseRelease(v304, new(3, 0, 3, 0), currentIsPrerelease: false)?.Tag == "v3.0.4", "3.0.3 正式版应能自动无感升级至 v3.0.4");
             Check(GitHubUpdates.ParseRelease(v304, new(3, 0, 4, 0), currentIsPrerelease: false) == null, "3.0.4 正式版不应重复提示升级 v3.0.4");
+
+            string v305 = Metadata("v3.0.5");
+            Check(GitHubUpdates.ParseRelease(v305, new(3, 0, 0, 0), currentIsPrerelease: false)?.Tag == "v3.0.5", "3.0.0 正式版应能直接升级至 v3.0.5");
+            Check(GitHubUpdates.ParseRelease(v305, new(3, 0, 2, 0), currentIsPrerelease: false)?.Tag == "v3.0.5", "3.0.2 正式版应能直接升级至 v3.0.5");
+            Check(GitHubUpdates.ParseRelease(v305, new(3, 0, 3, 0), currentIsPrerelease: false)?.Tag == "v3.0.5", "3.0.3 正式版应能直接升级至 v3.0.5");
+            Check(GitHubUpdates.ParseRelease(v305, new(3, 0, 4, 0), currentIsPrerelease: false)?.Tag == "v3.0.5", "3.0.4 正式版应能自动无感升级至 v3.0.5");
+            Check(GitHubUpdates.ParseRelease(v305, new(3, 0, 5, 0), currentIsPrerelease: false) == null, "3.0.5 正式版不应重复提示升级 v3.0.5");
         });
 
         await test("窗口焦点与Z序：3.0.3 设置窗口被遮挡时恢复顶层显示、不残留永久置顶且不打断自身浮层与最大化状态", () =>
