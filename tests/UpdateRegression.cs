@@ -438,12 +438,17 @@ internal static class UpdateRegression
                   shutdownEvents.All(e => e == "ShutdownUiExceptionIgnored"),
                 "退出阶段被忽略的晚到 UI 异常日志必须严格封顶为 3 条");
 
-            // 5. Verify v3.0.1 formal release upgrade detection from 2.8.1, 3.0.0-alpha.2, and 3.0.0.
+            // 5. Verify v3.0.1 and v3.0.2 formal release upgrade detection from 2.8.1, 3.0.0-alpha.2, 3.0.0, and 3.0.1.
             string v301 = Metadata("v3.0.1");
             Check(GitHubUpdates.ParseRelease(v301, new(2, 8, 1, 0), currentIsPrerelease: false)?.Tag == "v3.0.1", "2.8.1 应能升级至 v3.0.1");
             Check(GitHubUpdates.ParseRelease(v301, new(3, 0, 0, 0), currentIsPrerelease: true)?.Tag == "v3.0.1", "3.0.0-alpha.2 应能升级至 v3.0.1");
             Check(GitHubUpdates.ParseRelease(v301, new(3, 0, 0, 0), currentIsPrerelease: false)?.Tag == "v3.0.1", "3.0.0 正式版应能自动无感升级至 v3.0.1");
             Check(GitHubUpdates.ParseRelease(v301, new(3, 0, 1, 0), currentIsPrerelease: false) == null, "3.0.1 正式版不应重复提示升级 v3.0.1");
+
+            string v302 = Metadata("v3.0.2");
+            Check(GitHubUpdates.ParseRelease(v302, new(3, 0, 0, 0), currentIsPrerelease: false)?.Tag == "v3.0.2", "3.0.0 正式版应能直接升级至 v3.0.2");
+            Check(GitHubUpdates.ParseRelease(v302, new(3, 0, 1, 0), currentIsPrerelease: false)?.Tag == "v3.0.2", "3.0.1 正式版应能自动无感升级至 v3.0.2");
+            Check(GitHubUpdates.ParseRelease(v302, new(3, 0, 2, 0), currentIsPrerelease: false) == null, "3.0.2 正式版不应重复提示升级 v3.0.2");
         });
     }
 }

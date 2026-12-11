@@ -19,16 +19,25 @@ public readonly record struct AudioPacketDecision(int FramesToKeep, bool Reached
 public sealed class AudioPacketTimeline
 {
     public const long TicksPerSecond = 10_000_000;
-    private readonly int sampleRate;
-    private long? nextDevicePosition, lastDevicePosition, lastTimestamp;
+    public const long StartupStabilizationTicks = 3_500_000;
+    private readonly int sampleRate, startupStabilizationFrames, minPostStartupCleanFrames;
+    private long? firstTimestamp, nextDevicePosition, lastDevicePosition, lastTimestamp;
+    private long capturedFrames, postStartupCleanFrames;
+    private bool startupWindowClosed;
     private double lastEnd;
     public bool RequiresDeviceStop { get; private set; }
     public long ReportedGapFrames { get; private set; }
+    public long StartupGapFrames { get; private set; }
+    public long MidStreamGapFrames { get; private set; }
+    public bool HasQualityGap => MidStreamGapFrames > 0 || (StartupGapFrames > 0 && postStartupCleanFrames < minPostStartupCleanFrames);
     public AudioPacketTimeline(int sampleRate)
     {
         if (sampleRate is < 8000 or > 384000) throw new ArgumentOutOfRangeException(nameof(sampleRate));
         this.sampleRate = sampleRate;
+        startupStabilizationFrames = (int)Math.Ceiling(sampleRate * 0.35);
+        minPostStartupCleanFrames = (int)Math.Ceiling(sampleRate * 0.10);
     }
+    private static long AddClamped(long current, long delta) => (long)Math.Min(long.MaxValue, (decimal)current + delta);
     public void UseDeviceStop() => RequiresDeviceStop = true;
     public bool Covers(long stopAt) => !RequiresDeviceStop && lastTimestamp.HasValue && lastEnd >= stopAt;
     public AudioPacketDecision Inspect(int frames, long devicePosition, long timestamp,
@@ -47,19 +56,54 @@ public sealed class AudioPacketTimeline
         if (lastDevicePosition.HasValue && !invalidPosition)
         {
             if (devicePosition == lastDevicePosition.Value) anomaly |= AudioPacketAnomaly.RepeatedPosition;
-            else if (delta is not null and not 0)
-            {
-                anomaly |= AudioPacketAnomaly.PositionJump;
-                if (delta > 0 && !timestampError)
-                    ReportedGapFrames = (long)Math.Min(long.MaxValue, (decimal)ReportedGapFrames + delta.Value);
-            }
+            else if (delta is not null and not 0) anomaly |= AudioPacketAnomaly.PositionJump;
         }
         if (timestampError || timestamp < 0) anomaly |= AudioPacketAnomaly.TimestampError;
         if (lastTimestamp.HasValue && timestamp <= lastTimestamp.Value) anomaly |= AudioPacketAnomaly.NonMonotonicTimestamp;
         if (observedAt.HasValue && ((double)timestamp - observedAt.Value > TicksPerSecond / 100 ||
             (double)observedAt.Value - timestamp > Math.Max(TicksPerSecond, maxTimestampAge)))
             anomaly |= AudioPacketAnomaly.ImplausibleTimestamp;
+
+        bool badClock = (anomaly & (AudioPacketAnomaly.TimestampError | AudioPacketAnomaly.NonMonotonicTimestamp | AudioPacketAnomaly.ImplausibleTimestamp)) != 0;
+        if (!lastTimestamp.HasValue)
+        {
+            if (!badClock) firstTimestamp = timestamp;
+            else startupWindowClosed = true;
+        }
+        if (stopAt.HasValue || badClock || !firstTimestamp.HasValue ||
+            capturedFrames > startupStabilizationFrames ||
+            (double)timestamp - firstTimestamp.Value > StartupStabilizationTicks)
+        {
+            startupWindowClosed = true;
+        }
+
+        if (lastDevicePosition.HasValue && !invalidPosition && delta is > 0 && !timestampError)
+        {
+            ReportedGapFrames = AddClamped(ReportedGapFrames, delta.Value);
+            // Multi-channel microphone arrays and DSP APOs often emit 2-4 buffer alignment
+            // jumps within the first ~100-250 ms of a cold stream start before speech begins.
+            // Keep StopThenDrain enabled, but do not downgrade delivery when clean audio follows.
+            if (!startupWindowClosed && (decimal)StartupGapFrames + delta.Value <= startupStabilizationFrames)
+            {
+                StartupGapFrames += delta.Value;
+                postStartupCleanFrames = 0;
+            }
+            else
+            {
+                startupWindowClosed = true;
+                MidStreamGapFrames = AddClamped(MidStreamGapFrames, delta.Value);
+            }
+        }
+        else if (!startupWindowClosed && anomaly != AudioPacketAnomaly.None)
+        {
+            postStartupCleanFrames = 0;
+        }
+
+        if (anomaly == AudioPacketAnomaly.None && !stopAt.HasValue && StartupGapFrames > 0)
+            postStartupCleanFrames = AddClamped(postStartupCleanFrames, frames);
+
         if (anomaly != AudioPacketAnomaly.None) RequiresDeviceStop = true;
+        capturedFrames = AddClamped(capturedFrames, frames);
         if (invalidPosition) nextDevicePosition = null;
         else if (devicePosition == lastDevicePosition && expected.HasValue)
             nextDevicePosition = expected.Value <= long.MaxValue - frames ? expected.Value + frames : null;

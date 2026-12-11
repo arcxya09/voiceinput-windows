@@ -246,7 +246,44 @@ internal static class AudioReviewRegression
             var timeline = new AudioPacketTimeline(48000);
             timeline.Inspect(480, 0, 1_000_000, false, false);
             var packet=timeline.Inspect(480,960,1_200_000,false,false,1_150_000);
-            Check(packet.FramesToKeep==480&&timeline.ReportedGapFrames==480&&timeline.RequiresDeviceStop,"Tail gap should preserve text and request review");
+            Check(packet.FramesToKeep==480&&timeline.ReportedGapFrames==480&&timeline.MidStreamGapFrames==480&&timeline.HasQualityGap&&timeline.RequiresDeviceStop,"Tail gap should preserve text and request review");
+        }));
+        await test("麦克风阵列冷启动前350ms缓冲区对齐跳跃不误拦首次自动上屏，中段或超长缺口仍告警", () => Sync(() =>
+        {
+            // 1. Exact 48 kHz 4-ch microphone array cold-start sequence captured from production log:
+            // Packet 1 (pos 480, disc), Packet 2 (pos 4320, +3360, disc), Packet 3 (pos 4800, 96 frames, disc),
+            // Packet 4 (pos 5280, +384, period realignment), followed by clean continuous speech packets.
+            var coldStart = new AudioPacketTimeline(48000);
+            coldStart.Inspect(480, 480, 166_995_319_652, discontinuity: true, timestampError: false);
+            coldStart.Inspect(480, 4320, 166_996_123_012, discontinuity: true, timestampError: false);
+            coldStart.Inspect(96, 4800, 166_996_219_634, discontinuity: true, timestampError: false);
+            coldStart.Inspect(480, 5280, 166_996_319_768, discontinuity: false, timestampError: false);
+            Check(coldStart.ReportedGapFrames == 3744 && coldStart.StartupGapFrames == 3744 && coldStart.MidStreamGapFrames == 0,
+                "Cold-start alignment jumps must remain in raw telemetry without counting as mid-stream gaps");
+            Check(coldStart.HasQualityGap, "Before 100 ms of clean post-startup audio arrives, quality gap remains guarded");
+
+            long pos = 5760, ts = 166_996_419_768;
+            for (int i = 0; i < 60; i++, pos += 480, ts += 100_000)
+                coldStart.Inspect(480, pos, ts, discontinuity: false, timestampError: false);
+
+            Check(coldStart.RequiresDeviceStop && coldStart.ReportedGapFrames == 3744 && !coldStart.HasQualityGap,
+                "Cold-start alignment followed by clean speech must keep StopThenDrain but must NOT force clipboard fallback");
+
+            // 2. A real mid-recording dropout after startup has settled MUST still trigger HasQualityGap.
+            pos += 960; // 20 ms dropped mid-sentence
+            ts += 300_000;
+            coldStart.Inspect(480, pos, ts, discontinuity: true, timestampError: false);
+            Check(coldStart.MidStreamGapFrames == 960 && coldStart.HasQualityGap,
+                "Mid-utterance audio gap after cold start must still trigger clipboard review protection");
+
+            // 3. An oversized (>350 ms) freeze right after packet 1 is a real stall, not buffer alignment.
+            var startupFreeze = new AudioPacketTimeline(48000);
+            startupFreeze.Inspect(480, 0, 10_000_000, discontinuity: true, timestampError: false);
+            startupFreeze.Inspect(480, 20_000, 14_200_000, discontinuity: true, timestampError: false); // ~406 ms jump
+            for (int i = 0; i < 30; i++)
+                startupFreeze.Inspect(480, 20_480 + i * 480, 14_300_000 + i * 100_000, false, false);
+            Check(startupFreeze.MidStreamGapFrames > 0 && startupFreeze.HasQualityGap,
+                "A >350 ms stall at stream start must not be masked as benign cold-start alignment");
         }));
         await test("44.1至384kHz降采样保持语音频段并抑制混叠", () => Sync(() =>
         {
