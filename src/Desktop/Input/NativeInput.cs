@@ -493,21 +493,20 @@ public static class TextDelivery
     private static async Task<DeliveryResult> TypeUnicodeAsync(NativeTarget current,string text,Func<bool> valid,CancellationToken token,Action? dispatched)
     {
         // A CJK IME in native mode may convert injected characters into
-        // punctuation or candidates. Close it while typing, then restore it.
+        // punctuation or candidates. Suppress it while typing, then restore both
+        // OpenStatus and ConversionMode (TSF IMEs such as Microsoft Pinyin keep
+        // OpenStatus=1 and represent Chinese/English in ConversionMode).
         if (!valid() || token.IsCancellationRequested || Win32.Current() != current || Win32.Composing(current.Focus))
             return NotTyped("Interrupted");
         uint focusThread = Win32.GetWindowThreadProcessId(current.Focus, out _);
         if (focusThread == 0) return NotTyped("TargetChanged");
-        IntPtr ime=Win32.ImmGetDefaultIMEWnd(current.Focus);
-        int? open=ime==IntPtr.Zero?null:Win32.ImeControl(ime,5,0);
-        bool reopen=false;
-        if(open is null){if(Win32.ImeLayout(focusThread))return NotTyped("ImeStateUnknown");}
-        else if(open!=0)
-        {
-            if(Win32.ImeControl(ime,6,0) is null||Win32.ImeControl(ime,5,0)!=0)
-            {Win32.ImeControl(ime,6,1);return NotTyped("ImeNotClosed");}
-            reopen=true;
-        }
+        IntPtr ime = Win32.ImmGetDefaultIMEWnd(current.Focus);
+        var imeState = InputSafety.SuppressImeForUnicodeTyping(
+            hasImeWindow: ime != IntPtr.Zero,
+            isImeLayout: Win32.ImeLayout(focusThread),
+            (command, value) => Win32.ImeControl(ime, command, value));
+        if (!imeState.Allowed) return NotTyped(imeState.RefusalDiagnostic);
+        bool reopen = imeState.Suppressed;
         try
         {
             if(!valid()||token.IsCancellationRequested||Win32.Current()!=current||Modified())return NotTyped("Interrupted");
@@ -532,9 +531,10 @@ public static class TextDelivery
         finally
         {
             // Restore only our own change; the user may have switched modes meanwhile.
-            // An unanswered status query (busy target) still reopens: leaving the
-            // user's IME closed is worse than reopening one they reopened already.
-            if(reopen&&Win32.ImeControl(ime,5,0) is null or 0)Win32.ImeControl(ime,6,1);
+            // An unanswered status query (busy target) still restores both OpenStatus
+            // and ConversionMode: leaving a Chinese IME stuck in English is worse.
+            if (reopen)
+                InputSafety.RestoreImeAfterUnicodeTyping(imeState, (command, value) => Win32.ImeControl(ime, command, value));
         }
     }
 

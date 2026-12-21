@@ -160,6 +160,8 @@ internal static class InputDeliverySmoke
         Forms.TextBoxBase editor = plain;
         bool customActive = false;
         RawSurface? rawActive = null;
+        ITfThreadMgr? tsfMgr = null;
+        uint tsfTid = 0;
         // Smoke tests run on an isolated Windows desktop. Preserve an initial
         // empty/text clipboard, and refuse richer formats instead of discarding
         // them if somebody launches this fixture on their own desktop.
@@ -272,6 +274,34 @@ internal static class InputDeliverySmoke
                     }
                     finally { CloseClipboard(); }
                 }
+                else if (request.Operation == "SetImeMode")
+                {
+                    try
+                    {
+                        if (tsfMgr == null && TF_CreateThreadMgr(out var created) == 0 && created != null)
+                        {
+                            if (created.Activate(out uint tid) == 0) { tsfMgr = created; tsfTid = tid; }
+                        }
+                        if (tsfMgr is ITfCompartmentMgr cm)
+                        {
+                            Guid gOpen = GuidCompartmentKeyboardOpenClose;
+                            Guid gConv = GuidCompartmentKeyboardInputModeConversion;
+                            if (cm.GetCompartment(ref gOpen, out var cOpen) == 0 && cOpen != null)
+                            {
+                                object vOpen = 1;
+                                _ = cOpen.SetValue(tsfTid, ref vOpen);
+                            }
+                            if (cm.GetCompartment(ref gConv, out var cConv) == 0 && cConv != null)
+                            {
+                                object vConv = request.Mode == "chinese" ? 1025 : 0;
+                                _ = cConv.SetValue(tsfTid, ref vConv);
+                            }
+                            Forms.Application.DoEvents();
+                        }
+                    }
+                    catch { }
+                    Respond(Current());
+                }
                 else if (request.Operation == "Exit") form.Close();
                 else Respond(new("Invalid"));
             }
@@ -302,7 +332,11 @@ internal static class InputDeliverySmoke
             Environment.Exit(0);
         }) { IsBackground = true, Name = "Input fixture parent lifetime" }.Start();
         try { Forms.Application.Run(form); }
-        finally { qtSurface?.Dispose(); ansiSurface?.Dispose(); RestoreClipboard(); }
+        finally
+        {
+            if (tsfMgr != null) { try { _ = tsfMgr.Deactivate(); } catch { } }
+            qtSurface?.Dispose(); ansiSurface?.Dispose(); RestoreClipboard();
+        }
         return 0;
     }
 
@@ -581,7 +615,9 @@ internal static class InputDeliverySmoke
                     await Task.Delay(20, token);
                 Require(Win32.Current() == native, "The direct-input control could not obtain foreground focus.");
                 var typed = await TextDelivery.TypeAsync(new InputTarget(native, "", ""), body, () => !process.HasExited, token);
-                Require(typed.State == "Sent" && typed.Diagnostic == (mode == "custom" ? "UnicodeInput" : "EditReplaceSelection"),
+                Require(typed.State == "Sent" && (mode == "custom"
+                    ? typed.Diagnostic is "UnicodeInput" or "UnicodeInputImeClosed"
+                    : typed.Diagnostic == "EditReplaceSelection"),
                     mode + " direct input returned " + typed.State + " / " + typed.Diagnostic);
                 string expected = original + body;
                 Reply readback = new("Pending");
@@ -599,6 +635,67 @@ internal static class InputDeliverySmoke
                 Require(readback.PasteDown == 0 && readback.PasteUp == 0 && readback.PasteMessages == 0
                     && readback.PacketKeys == (mode == "custom" ? body.Length : 0),
                     mode + " direct input used the wrong channel: " + $"down={readback.PasteDown}, packets={readback.PacketKeys}, WM_PASTE={readback.PasteMessages}");
+            }
+            // When a CJK TSF IME (e.g. Microsoft Pinyin) is active on this host,
+            // verify Unicode direct input temporarily suppresses ConversionMode and
+            // restores Chinese mode (1025) instead of leaving the user in English (0),
+            // and leaves English mode (0) untouched without issuing IME toggles.
+            {
+                var prepared = await Query(new("Prepare", "custom", ""));
+                Require(prepared.Code == "Ready" && prepared.Focus != 0, "The TSF IME fixture could not prepare.");
+                uint seedSequence = GetClipboardSequenceNumber();
+                var native = new NativeTarget(new IntPtr(prepared.Window), new IntPtr(prepared.Focus), prepared.Thread, prepared.Process);
+                _ = SetForegroundWindow(native.Window);
+                for (int i = 0; Win32.Observe(native) != RealtimeTranscription.Core.FocusObservation.Stable && i < 50; i++)
+                    await Task.Delay(20, token);
+                Require((await Query(new("SetImeMode", "chinese"))).Code == "Ready", "The TSF IME fixture failed to set Chinese mode.");
+                IntPtr ime = Win32.ImmGetDefaultIMEWnd(native.Focus);
+                if (ime != IntPtr.Zero
+                    && Win32.ImeControl(ime, RealtimeTranscription.Core.InputSafety.ImcGetOpenStatus, 0) is not (null or 0)
+                    && Win32.ImeControl(ime, RealtimeTranscription.Core.InputSafety.ImcGetConversionMode, 0) == 1025)
+                {
+                    const string tsfChineseSample = "测试 VoiceInput 3.0.6：输入后仍保持中文模式！";
+                    var typed = await TextDelivery.TypeAsync(new InputTarget(native, "", ""), tsfChineseSample, () => !process.HasExited, token);
+                    Require(typed.State == "Sent" && typed.Diagnostic == "UnicodeInputImeClosed",
+                        "TSF Chinese IME direct input returned " + typed.State + " / " + typed.Diagnostic);
+                    Reply readback = new("Pending");
+                    for (int i = 0; i < 50; i++)
+                    {
+                        readback = await Query(new("Read", Text: ClipboardSeed));
+                        if (readback.Text == tsfChineseSample) break;
+                        await Task.Delay(20, token);
+                    }
+                    Require(readback.Text == tsfChineseSample && readback.ClipboardText == ClipboardSeed
+                        && GetClipboardSequenceNumber() == seedSequence && readback.PasteDown == 0 && readback.PasteUp == 0
+                        && readback.PacketKeys == tsfChineseSample.Length,
+                        "TSF Chinese IME direct input corrupted text or fell back to clipboard paste.");
+                    int? openAfter = Win32.ImeControl(ime, RealtimeTranscription.Core.InputSafety.ImcGetOpenStatus, 0);
+                    int? convAfter = Win32.ImeControl(ime, RealtimeTranscription.Core.InputSafety.ImcGetConversionMode, 0);
+                    Require(openAfter != 0 && convAfter == 1025,
+                        $"TSF Chinese IME mode was not restored after direct input (open={openAfter}, conv={convAfter}).");
+
+                    var preparedEng = await Query(new("Prepare", "custom", ""));
+                    Require(preparedEng.Code == "Ready", "The TSF English IME fixture could not prepare.");
+                    uint engSeed = GetClipboardSequenceNumber();
+                    Require((await Query(new("SetImeMode", "english"))).Code == "Ready", "The TSF IME fixture failed to set English mode.");
+                    if (Win32.ImeControl(ime, RealtimeTranscription.Core.InputSafety.ImcGetConversionMode, 0) == 0)
+                    {
+                        const string tsfEnglishSample = "English mode stays untouched.";
+                        var typedEng = await TextDelivery.TypeAsync(new InputTarget(native, "", ""), tsfEnglishSample, () => !process.HasExited, token);
+                        Require(typedEng.State == "Sent" && typedEng.Diagnostic == "UnicodeInput",
+                            "TSF English IME direct input returned " + typedEng.State + " / " + typedEng.Diagnostic);
+                        Reply readEng = new("Pending");
+                        for (int i = 0; i < 50; i++)
+                        {
+                            readEng = await Query(new("Read", Text: ClipboardSeed));
+                            if (readEng.Text == tsfEnglishSample) break;
+                            await Task.Delay(20, token);
+                        }
+                        Require(readEng.Text == tsfEnglishSample && GetClipboardSequenceNumber() == engSeed
+                            && Win32.ImeControl(ime, RealtimeTranscription.Core.InputSafety.ImcGetConversionMode, 0) == 0,
+                            "TSF English IME direct input failed or mutated English mode.");
+                    }
+                }
             }
             // Multi-line text is never typed as keys into a non-edit control: it must
             // report that nothing was sent so the caller can use whole-text paste.
@@ -700,6 +797,41 @@ internal static class InputDeliverySmoke
         }
     }
 
+    private static readonly Guid GuidCompartmentKeyboardOpenClose = new("58273AAD-01BB-4164-95C6-755BA0B5162D");
+    private static readonly Guid GuidCompartmentKeyboardInputModeConversion = new("CCF05DD8-4A87-11D7-A6E2-00065B84435C");
+
+    [ComImport, Guid("AA80E801-2021-11D2-93E0-0060B067B86E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ITfThreadMgr
+    {
+        int Activate(out uint ptid);
+        int Deactivate();
+        int CreateDocumentMgr(out IntPtr ppdim);
+        int EnumDocumentMgrs(out IntPtr ppenum);
+        int GetFocus(out IntPtr ppdimFocus);
+        int SetFocus(IntPtr pdimFocus);
+        int AssociateFocus(IntPtr hwnd, IntPtr pdimNew, out IntPtr ppdimPrev);
+        int IsThreadFocus([MarshalAs(UnmanagedType.Bool)] out bool pfThreadFocus);
+        int GetFunctionProvider(ref Guid clsid, out IntPtr ppFuncProv);
+        int EnumFunctionProviders(out IntPtr ppenum);
+        int GetGlobalCompartment(out ITfCompartmentMgr ppCompMgr);
+    }
+
+    [ComImport, Guid("7DCF57AC-18AD-438B-824D-979BFFB74B7C"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ITfCompartmentMgr
+    {
+        int GetCompartment(ref Guid rguid, out ITfCompartment ppcomp);
+        int ClearCompartment(uint tid, ref Guid rguid);
+        int EnumCompartments(out IntPtr ppenum);
+    }
+
+    [ComImport, Guid("BB08F7A9-607A-4384-8623-056892B64371"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ITfCompartment
+    {
+        int SetValue(uint tid, [In] ref object pvarValue);
+        int GetValue(out object pvarValue);
+    }
+
+    [DllImport("msctf.dll")] private static extern int TF_CreateThreadMgr(out ITfThreadMgr pptim);
     [DllImport("user32.dll")] private static extern bool OpenClipboard(IntPtr owner);
     [DllImport("user32.dll")] private static extern bool CloseClipboard();
     [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(uint process);
