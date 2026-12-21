@@ -143,6 +143,158 @@ internal static class InputReviewRegression
             }
             return Task.CompletedTask;
         });
+        await test("TSF微软拼音与传统IMM32直接键入临时抑制输入法后精确恢复原中文ConversionMode与OpenStatus", () =>
+        {
+            // 1. Windows 10/11 TSF Microsoft Pinyin in Chinese mode (open=1, conv=1025):
+            // IMC_SETOPENSTATUS(0) keeps open=1 and clears conv to 0; IMC_SETOPENSTATUS(1) leaves conv=0.
+            {
+                int open = 1, conv = 1025;
+                var calls = new List<(int Cmd, int Val)>();
+                int? TsfPinyin(int cmd, int val)
+                {
+                    calls.Add((cmd, val));
+                    return cmd switch
+                    {
+                        InputSafety.ImcGetOpenStatus => open,
+                        InputSafety.ImcSetOpenStatus => val == 0 ? (conv = 0) : 0,
+                        InputSafety.ImcGetConversionMode => conv,
+                        InputSafety.ImcSetConversionMode => (conv = val) & 0,
+                        _ => 0
+                    };
+                }
+                var state = InputSafety.SuppressImeForUnicodeTyping(true, true, TsfPinyin);
+                Check(state.Allowed && state.Suppressed && state.OriginalOpen == 1 && state.OriginalConversion == 1025);
+                Check(open == 1 && conv == 0);
+                InputSafety.RestoreImeAfterUnicodeTyping(state, TsfPinyin);
+                Check(open == 1 && conv == 1025);
+                Check(calls.Any(c => c == (InputSafety.ImcSetConversionMode, 1025)));
+            }
+
+            // 2. TSF IME where IMC_SETOPENSTATUS(0) leaves both open=1 and conv active (e.g. Japanese 0x19):
+            // falls back to IMC_SETCONVERSIONMODE preserving non-conversion bits (0x10) and restores 0x19.
+            {
+                int open = 1, conv = 0x19; // NATIVE | FULLSHAPE | ROMAN
+                int? TsfConvOnly(int cmd, int val) => cmd switch
+                {
+                    InputSafety.ImcGetOpenStatus => open,
+                    InputSafety.ImcSetOpenStatus => 0,
+                    InputSafety.ImcGetConversionMode => conv,
+                    InputSafety.ImcSetConversionMode => (conv = val) & 0,
+                    _ => 0
+                };
+                var state = InputSafety.SuppressImeForUnicodeTyping(true, true, TsfConvOnly);
+                Check(state.Allowed && state.Suppressed && open == 1 && conv == 0x10);
+                InputSafety.RestoreImeAfterUnicodeTyping(state, TsfConvOnly);
+                Check(open == 1 && conv == 0x19);
+            }
+
+            // 3. TSF Microsoft Pinyin already in English mode (open=1, conv=0):
+            // zero set calls issued, allowed without suppression, stays English.
+            {
+                int setCalls = 0;
+                int? TsfEnglish(int cmd, int val)
+                {
+                    if (cmd is InputSafety.ImcSetOpenStatus or InputSafety.ImcSetConversionMode) setCalls++;
+                    return cmd switch
+                    {
+                        InputSafety.ImcGetOpenStatus => 1,
+                        InputSafety.ImcGetConversionMode => 0,
+                        _ => 0
+                    };
+                }
+                var state = InputSafety.SuppressImeForUnicodeTyping(true, true, TsfEnglish);
+                Check(state.Allowed && !state.Suppressed && setCalls == 0);
+                InputSafety.RestoreImeAfterUnicodeTyping(state, TsfEnglish);
+                Check(setCalls == 0);
+            }
+
+            // 4. Legacy pure-IMM32 IME in Chinese mode (open=1, conv=1025):
+            // IMC_SETOPENSTATUS(0) sets open=0; reopening defaults conv to 0 or 1, and restore brings back 1025.
+            foreach (int reopenDefaultConv in new[] { 0, 1 })
+            {
+                int open = 1, conv = 1025;
+                int? LegacyImm(int cmd, int val) => cmd switch
+                {
+                    InputSafety.ImcGetOpenStatus => open,
+                    InputSafety.ImcSetOpenStatus => (open = val) == 1 ? ((conv = reopenDefaultConv) & 0) : 0,
+                    InputSafety.ImcGetConversionMode => conv,
+                    InputSafety.ImcSetConversionMode => (conv = val) & 0,
+                    _ => 0
+                };
+                var state = InputSafety.SuppressImeForUnicodeTyping(true, true, LegacyImm);
+                Check(state.Allowed && state.Suppressed && open == 0);
+                InputSafety.RestoreImeAfterUnicodeTyping(state, LegacyImm);
+                Check(open == 1 && conv == 1025);
+            }
+
+            // 5. Already closed pure-IMM32 / Japanese Direct Input (open=0, conv=1025):
+            // zero set calls, remains closed.
+            {
+                int setCalls = 0;
+                int? ClosedImm(int cmd, int val)
+                {
+                    if (cmd is InputSafety.ImcSetOpenStatus or InputSafety.ImcSetConversionMode) setCalls++;
+                    return cmd == InputSafety.ImcGetOpenStatus ? 0 : 1025;
+                }
+                var state = InputSafety.SuppressImeForUnicodeTyping(true, true, ClosedImm);
+                Check(state.Allowed && !state.Suppressed && setCalls == 0);
+                InputSafety.RestoreImeAfterUnicodeTyping(state, ClosedImm);
+                Check(setCalls == 0);
+            }
+
+            // 6. Stubborn IME refusing both IMC_SETOPENSTATUS(0) and IMC_SETCONVERSIONMODE:
+            // rolls back cleanly and refuses with ImeNotClosed.
+            {
+                int open = 1, conv = 1025;
+                var writes = new List<(int Cmd, int Val)>();
+                int? Stubborn(int cmd, int val)
+                {
+                    if (cmd is InputSafety.ImcSetOpenStatus or InputSafety.ImcSetConversionMode) writes.Add((cmd, val));
+                    return cmd == InputSafety.ImcGetOpenStatus ? open : cmd == InputSafety.ImcGetConversionMode ? conv : 0;
+                }
+                var state = InputSafety.SuppressImeForUnicodeTyping(true, true, Stubborn);
+                Check(!state.Allowed && !state.Suppressed && state.RefusalDiagnostic == "ImeNotClosed");
+                Check(writes.Contains((InputSafety.ImcSetOpenStatus, 0)) && writes.Contains((InputSafety.ImcSetConversionMode, 0)));
+            }
+
+            // 7. Manual user switch back to Chinese during DrainAsync is respected; busy target timeout still restores.
+            {
+                int conv = 1; // User switched to Chinese + English punctuation while open remained 1.
+                int setConvCalls = 0;
+                int? UserSwitched(int cmd, int val)
+                {
+                    if (cmd == InputSafety.ImcSetConversionMode) { setConvCalls++; conv = val; }
+                    return cmd == InputSafety.ImcGetOpenStatus ? 1 : cmd == InputSafety.ImcGetConversionMode ? conv : 0;
+                }
+                InputSafety.RestoreImeAfterUnicodeTyping(new(true, true, "", 1, 1025), UserSwitched);
+                Check(setConvCalls == 0 && conv == 1);
+
+                var busyWrites = new List<(int Cmd, int Val)>();
+                int? BusyTarget(int cmd, int val)
+                {
+                    if (cmd is InputSafety.ImcSetOpenStatus or InputSafety.ImcSetConversionMode) busyWrites.Add((cmd, val));
+                    return null;
+                }
+                InputSafety.RestoreImeAfterUnicodeTyping(new(true, true, "", 1, 1025), BusyTarget);
+                Check(busyWrites.Contains((InputSafety.ImcSetOpenStatus, 1)) && busyWrites.Contains((InputSafety.ImcSetConversionMode, 1025)));
+            }
+
+            // 8. Missing/unresponsive IME: CJK layout refuses with ImeStateUnknown; non-CJK proceeds.
+            {
+                var cjkNoWnd = InputSafety.SuppressImeForUnicodeTyping(false, true, (_, _) => 0);
+                Check(!cjkNoWnd.Allowed && cjkNoWnd.RefusalDiagnostic == "ImeStateUnknown");
+                var cjkHungOpen = InputSafety.SuppressImeForUnicodeTyping(true, true, (_, _) => null);
+                Check(!cjkHungOpen.Allowed && cjkHungOpen.RefusalDiagnostic == "ImeStateUnknown");
+                var cjkHungConv = InputSafety.SuppressImeForUnicodeTyping(true, true, (cmd, _) => cmd == InputSafety.ImcGetOpenStatus ? 1 : null);
+                Check(!cjkHungConv.Allowed && cjkHungConv.RefusalDiagnostic == "ImeStateUnknown");
+
+                var enNoWnd = InputSafety.SuppressImeForUnicodeTyping(false, false, (_, _) => 0);
+                Check(enNoWnd.Allowed && !enNoWnd.Suppressed);
+                var enNullOpen = InputSafety.SuppressImeForUnicodeTyping(true, false, (_, _) => null);
+                Check(enNullOpen.Allowed && !enNullOpen.Suppressed);
+            }
+            return Task.CompletedTask;
+        });
     }
     private sealed class FakeWorker(Func<string,CancellationToken,Task<string?>> reply):IIsolatedInputWorker
     {

@@ -47,9 +47,92 @@ public sealed class BoundedInputQuery
     }
 }
 
+public readonly record struct ImeSuppressionState(
+    bool Allowed,
+    bool Suppressed,
+    string RefusalDiagnostic,
+    int OriginalOpen,
+    int? OriginalConversion);
+
 public static class InputSafety
 {
     public const int BatchCharacters = 128;
+    // WM_IME_CONTROL commands (imm.h)
+    public const int ImcGetConversionMode = 1;
+    public const int ImcSetConversionMode = 2;
+    public const int ImcGetOpenStatus = 5;
+    public const int ImcSetOpenStatus = 6;
+    // IME_CMODE_* bits that actively transform keystrokes or punctuation:
+    // NATIVE (0x0001: Chinese/Hangul/Hiragana), KATAKANA (0x0002), FULLSHAPE (0x0008),
+    // CHARCODE (0x0020), HANJACONVERT (0x0040), SYMBOL (0x0400: CJK fullwidth punctuation).
+    public const int ActiveImeConversionMask = 0x0001 | 0x0002 | 0x0008 | 0x0020 | 0x0040 | 0x0400;
+
+    public static ImeSuppressionState SuppressImeForUnicodeTyping(bool hasImeWindow, bool isImeLayout, Func<int, int, int?> imeControl)
+    {
+        if (!hasImeWindow)
+            return isImeLayout ? new(false, false, "ImeStateUnknown", 0, null) : new(true, false, "", 0, null);
+        int? open = imeControl(ImcGetOpenStatus, 0);
+        if (open is null)
+            return isImeLayout ? new(false, false, "ImeStateUnknown", 0, null) : new(true, false, "", 0, null);
+        if (open.Value == 0)
+            return new(true, false, "", 0, null);
+
+        int? conversion = imeControl(ImcGetConversionMode, 0);
+        if (conversion is not int origConv)
+            return new(false, false, "ImeStateUnknown", open.Value, null);
+        if ((origConv & ActiveImeConversionMask) == 0)
+            return new(true, false, "", open.Value, origConv);
+
+        int suppressedConv = origConv & ~ActiveImeConversionMask;
+        var rollbackState = new ImeSuppressionState(true, true, "", open.Value, origConv);
+        if (imeControl(ImcSetOpenStatus, 0) is null)
+        {
+            RestoreImeAfterUnicodeTyping(rollbackState, imeControl);
+            return new(false, false, "ImeNotClosed", open.Value, origConv);
+        }
+        int? afterOpen = imeControl(ImcGetOpenStatus, 0);
+        if (afterOpen is null)
+        {
+            RestoreImeAfterUnicodeTyping(rollbackState, imeControl);
+            return new(false, false, "ImeNotClosed", open.Value, origConv);
+        }
+        if (afterOpen.Value != 0)
+        {
+            int? afterConv = imeControl(ImcGetConversionMode, 0);
+            if (afterConv is int c && (c & ActiveImeConversionMask) != 0)
+            {
+                if (imeControl(ImcSetConversionMode, suppressedConv) is null)
+                {
+                    RestoreImeAfterUnicodeTyping(rollbackState, imeControl);
+                    return new(false, false, "ImeNotClosed", open.Value, origConv);
+                }
+                afterConv = imeControl(ImcGetConversionMode, 0);
+            }
+            if (afterConv is not int verifiedConv || (verifiedConv & ActiveImeConversionMask) != 0)
+            {
+                RestoreImeAfterUnicodeTyping(rollbackState, imeControl);
+                return new(false, false, "ImeNotClosed", open.Value, origConv);
+            }
+        }
+        return rollbackState;
+    }
+
+    public static void RestoreImeAfterUnicodeTyping(ImeSuppressionState state, Func<int, int, int?> imeControl)
+    {
+        if (!state.Suppressed) return;
+        bool reopened = false;
+        if (state.OriginalOpen != 0 && imeControl(ImcGetOpenStatus, 0) is null or 0)
+        {
+            imeControl(ImcSetOpenStatus, 1);
+            reopened = true;
+        }
+        if (state.OriginalConversion is int origConv && (origConv & ActiveImeConversionMask) != 0)
+        {
+            int? currentConv = imeControl(ImcGetConversionMode, 0);
+            if (currentConv is null || (currentConv.Value & ActiveImeConversionMask) == 0 || (reopened && currentConv.Value != origConv))
+                imeControl(ImcSetConversionMode, origConv);
+        }
+    }
     public static bool HasOtherModifier(int trigger, Func<int, bool> down)
         => new[] { 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5b, 0x5c }.Any(key => key != trigger && down(key));
 
